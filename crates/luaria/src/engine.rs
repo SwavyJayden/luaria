@@ -95,6 +95,14 @@ pub(crate) const TAM_REGIAO: usize = 0x20_0000;
 /// IoEvLoop lia a LSDA corrompida e saltava para o stub -> GP fault pós-exec.
 pub(crate) const TAM_RING: usize = 0x9_0000;
 
+/// Tamanho da região anônima RWX dedicada à arena do runtime sintético
+/// (strings + code_exec + protos + desc + envs + parrs + ctab). Antes vivia na
+/// página do stub, DENTRO do livroblox.so — a mesma página que o jogo já pisa
+/// (o antigo clobber do flat[0] prova escrita do cliente ali). O clobber
+/// intermitente derrubava o hit do GETGLOBAL (~2/3 das vezes quebrava, com os
+/// MESMOS bytes de exec e as MESMAS entradas de ctab). Fora do .so é estável.
+pub(crate) const TAM_ARENA: usize = 0x1_0000;
+
 /// Quantas vezes o motor reaproveita o freio quando a thread freada não serve
 /// (o cliente sobrevive ao SIGSEGV: a chamada remota roda na thread do hook).
 const TENTATIVAS: u32 = 3;
@@ -173,6 +181,9 @@ pub struct Motor {
     /// Região mmap anônima RWX dedicada ao runtime do motor (ring + flat +
     /// pfake). Fica fora do .so de propósito (ver `TAM_RING`). 0 = não criada.
     pub ring: std::cell::Cell<u64>,
+    /// Região mmap anônima RWX da arena do runtime sintético (ver `TAM_ARENA`).
+    /// 0 = ainda não criada.
+    pub arena: std::cell::Cell<u64>,
     pub indice: crate::eh_frame::Indice,
     /// Primeiros bytes da seção de código do último chunk compilado: serve para
     /// localizar o campo `code` do Proto em runtime (o offset muda por build).
@@ -281,6 +292,7 @@ impl Motor {
             estados: Default::default(),
             regiao: Default::default(),
             ring: Default::default(),
+            arena: Default::default(),
             identidade: Identidade {
                 pid,
                 inicio: crate::process::inicio_do_processo(pid).unwrap_or(0),
@@ -1116,6 +1128,10 @@ impl Motor {
                 // os demais. Empate desempata pelo cache. Forçar o primeiro que
                 // passar dava worker boot-idle cujo print resolve nil (AAA mudo).
                 let mut cands: Vec<(i64, i32, String, u64, [u64; 27])> = Vec::new();
+                // G (=[L+0x18]) de cada thread coerente — o freeze/auditoria de
+                // GC por-worker precisa deles (audit 2026-12-13: o thread que
+                // morre em 0x360a016 é um Worker C cujo G nunca era congelado).
+                let mut gs_workers: Vec<(i32, u64, u64)> = Vec::new();
                 for &(t, ref nome) in &nomes {
                     if nome == "Main" {
                         continue;
@@ -1140,17 +1156,25 @@ impl Motor {
                     if cache_n == 0 {
                         continue;
                     }
-                    // L->top (+0x20) e stack base (+0x30) devem ser ponteiros
-                    // válidos no processo. Worker boot-idle tem lixo aqui.
-                    let top_cand = self.alvo.u64_em(l + 0x20).unwrap_or(0);
-                    let stk_cand = self.alvo.u64_em(l + 0x30).unwrap_or(0);
-                    if !(top_cand >= 0x10_0000
-                        && stk_cand >= 0x10_0000
-                        && self.alvo.dentro_do_processo(top_cand)
-                        && self.alvo.dentro_do_processo(stk_cand))
+                    // Coerência REAL do lua_State. Offsets: OFF_BASE=0x20 (reg
+                    // base/r10), OFF_TOP=0x28, OFF_STACK=0x30. O código antigo
+                    // lia l+0x20 como se fosse "top" e nunca checava o base — por
+                    // isso um worker com base lixo (abaixo da stack) era forçado e
+                    // depois abortava o run no guard de fase_remota ("inconsistent
+                    // state"). Espelha o mesmo guard aqui: topo E base têm de cair
+                    // na janela [stack, stack+0x100000].
+                    let base_cand = self.alvo.u64_em(l + OFF_BASE).unwrap_or(0);
+                    let top_cand = self.alvo.u64_em(l + OFF_TOP).unwrap_or(0);
+                    let stk_cand = self.alvo.u64_em(l + OFF_STACK).unwrap_or(0);
+                    let dentro_stk = |p: u64| p >= stk_cand && p.saturating_sub(stk_cand) <= 0x100_000;
+                    if stk_cand < 0x10_0000
+                        || !self.alvo.dentro_do_processo(stk_cand)
+                        || !dentro_stk(top_cand)
+                        || base_cand == 0
+                        || !dentro_stk(base_cand)
                     {
                         log.push(format!(
-                            "  thread {t}: L={l:#x} vivo mas top={top_cand:#x} stk={stk_cand:#x} — boot-idle, skip"
+                            "  thread {t}: L={l:#x} incoerente (top={top_cand:#x} base={base_cand:#x} stk={stk_cand:#x}) — skip"
                         ));
                         continue;
                     }
@@ -1161,9 +1185,36 @@ impl Motor {
                     }
                     let eh_worker = nome.starts_with("RBX Worker");
                     let score = cache_n * 2 + if eh_worker { 1000 } else { 0 };
+                    let g_cand = self.alvo.u64_em(l + 0x18).unwrap_or(0);
+                    gs_workers.push((t, l, g_cand));
                     cands.push((score, t, nome.clone(), l, r));
                 }
                 cands.sort_by(|a, b| b.0.cmp(&a.0));
+                // Congelamento de GC por-worker (auditoria de sobrevivência:
+                // o G congelado até hoje era só o do worker forçado; quem morre
+                // em +0x360a016 é outro worker). Com LUARIA_CONGELA_TODOS=1,
+                // aplica a MESMA receita do freeze a cada G distinto; sem a
+                // env, só audita (loga os campos de cada G).
+                {
+                    let mut vistos: Vec<u64> = Vec::new();
+                    for (t, l, g) in gs_workers.iter() {
+                        if *g < 0x1000 || vistos.contains(g) {
+                            continue;
+                        }
+                        vistos.push(*g);
+                        let s08 = self.alvo.u64_em(*g + 0x08).unwrap_or(0);
+                        let s10 = self.alvo.u64_em(*g + 0x10).unwrap_or(0);
+                        log.push(format!(
+                            "G workers: tid={t} L={l:#x} G={g:#x} G+0x08={s08:#x} G+0x10={s10:#x}"
+                        ));
+                        if std::env::var("LUARIA_CONGELA_TODOS").is_ok() {
+                            let _ = self.alvo.escrever(*g + 0x08, &u64::MAX.to_le_bytes());
+                            let novo10 = s10.wrapping_add(0xffff_ffff_8000_0000);
+                            let _ = self.alvo.escrever(*g + 0x10, &novo10.to_le_bytes());
+                        }
+                    }
+                    log.push(format!("G workers: {} G distintos", vistos.len()));
+                }
                 let mut forcou = false;
                 for &(score, t, ref nome, l, orig) in &cands {
                     if forcou {
@@ -3457,7 +3508,22 @@ impl Motor {
 
         // ---- layout dinâmico
         let al = |x: u64, a: u64| (x + a - 1) & !(a - 1);
-        let str_base = stub + 0xC00;
+        // Arena fora do .so (ver TAM_ARENA): o cliente pisa a página do stub e
+        // clobberava desc/envs/ctab/strings -> o hit do GETGLOBAL virava loteria.
+        let arena = {
+            let cache = self.arena.get();
+            if cache != 0 && self.alvo.bytes(cache, 16).is_ok() {
+                cache
+            } else {
+                let r = self.mmap_anonimo(sessao, trap, TAM_ARENA, PROT_RWX)?;
+                self.arena.set(r);
+                log.push(format!(
+                    "runtime: arena anon RWX em {r:#x} ({TAM_ARENA:#x} bytes)"
+                ));
+                r
+            }
+        };
+        let str_base = arena + 0xC00;
         let code_base = al(str_base + chunk.strings.len() as u64 * 0x40, 0x100);
         let protos_base = al(code_base + 0x600, 0x40);
         // +16 slots de Proto-resumo (continuação de RETURN por call site).
@@ -3476,9 +3542,9 @@ impl Motor {
         // tv_base; dentro do ring (zona só-do-motor, hist/markers sobrevivem
         // ao run) fica estável.
         let ctab = al(tv_base + N_RESUME * 16 + 0x100, 0x40);
-        if ctab + 0x2000 > stub + 0x5000 {
+        if ctab + 0x2000 > arena + TAM_ARENA as u64 {
             return Err(ErroMotor::Io(format!(
-                "runtime: layout estoura a página (ctab={ctab:#x} fim={:#x})",
+                "runtime: layout estoura a arena (ctab={ctab:#x} fim={:#x})",
                 ctab + 0x2000
             )));
         }
@@ -3785,11 +3851,12 @@ impl Motor {
             code_exec.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
             n_words += 1;
             log.push(format!(
-                "  proto[{i}] canon={} aux(L)={} -> exec words={n_words} off={:#x} bytes={}",
+                "  proto[{i}] canon={} aux(L)={} -> exec words={n_words} off={:#x} bytes={} exec={}",
                 pr.sizecode,
                 crate::opcodes::palavras_aux("LOADK"),
                 code_offs[i],
-                hex(&canon)
+                hex(&canon),
+                hex(&code_exec[..code_exec.len().min(48)])
             ));
         }
         if code_exec.len() > 0x600 {
@@ -3997,8 +4064,8 @@ impl Motor {
             .or_else(|| resolved.values().next().map(|&(_, f)| f))
             .unwrap_or(0);
         if k398 != 0 && fn_arr != 0 {
-            let ft2 = stub + 0x3700;
-            let arr8 = stub + 0x3800;
+            let ft2 = arena + 0x8000;
+            let arr8 = arena + 0x8200;
             let mut f2 = [0u8; 0x40];
             f2[3] = 9; // shape: getstr usa [obj+5]=0 -> mask 0 -> bucket 0
             f2[0x10..0x18].copy_from_slice(&arr8.to_le_bytes());
@@ -4173,6 +4240,16 @@ impl Motor {
         self.alvo.escrever(code_base, &code_exec).map_err(|e| ErroMotor::Io(format!("code_exec: {e}")))?;
         let _ = std::fs::write("/tmp/code_exec.bin", &code_exec);
         log.push(format!("code_exec {} bytes -> /tmp/code_exec.bin", code_exec.len()));
+        // Readback: o VM leu byte0==0 no primeiro dispatch mesmo com o dump
+        // local dizendo 0x3a — confirma se a escrita chegou na arena.
+        match self.alvo.bytes(code_base, 16) {
+            Ok(rb) => log.push(format!("runtime: code readback @{code_base:#x}={}", hex(&rb))),
+            Err(e) => log.push(format!("runtime: code readback @{code_base:#x} FALHOU: {e}")),
+        }
+        match self.alvo.bytes(ctab, 32) {
+            Ok(rb) => log.push(format!("runtime: ctab[0] readback={}", hex(&rb))),
+            Err(e) => log.push(format!("runtime: ctab[0] readback FALHOU: {e}")),
+        }
 
         // ---- 8b. Continuação de RETURN (ord22 +0x35fbe52). Retorno normal
         // (tag != 8) -> tryfuncTM(2733c0f) -> resolver 271ac2b:
@@ -4388,7 +4465,7 @@ impl Motor {
         // genérico lê expected[op] direto). 0 = slot não usado (deixa como
         // está). O jogo lazy-fill clobbers slots em plena execução (medido:
         // 0xcf E 0x28/RETURN viraram handlers errados entre dispatches).
-        let exp_by_op = ring + 0x3200;
+        let exp_by_op = ring + 0x20000;
         self.alvo.escrever(exp_by_op, &[0u8; 0x800]).ok();
         for (k, &s) in guard_slots.iter().enumerate() {
             self.alvo
@@ -4398,39 +4475,87 @@ impl Motor {
                 )
                 .ok();
         }
-        // Guard GENÉRICO por opbyte. Chamado pelo fim do tramp_tr via E9 —
-        // rcx=tab_base e rax=op byte já estabelecidos. rdx/r8/r9 scratch.
-        //   48 ba <exp_by_op>   movabs rdx,exp_by_op      (10B)
-        //   4c 8b 04 c2         mov (%rdx,%rax,8),%r8     (4B) expected[op]
-        //   4d 85 c0            test %r8,%r8              (3B)
-        //   74 0d               je done  (slot unused)    (2B) -> off 32
-        //   4a 8b 0c c1         mov (%rcx,%rax,8),%r9     (4B) atual
-        //   4d 39 c8            cmp %r9,%r8 (eq->ZF)      (3B)
-        //   74 04               je done  (já correto)     (2B) -> off 32
-        //   4c 89 04 c1         mov %r8,(%rcx,%rax,8)     (4B) restaura
-        //   ff 24 c1            jmp *(%rcx,%rax,8) = done (3B)
-        let tramp_guard = tramp_base + 0x4e0;
+        // Guard GENÉRICO por opbyte — RELOCADO para a região anônima RWX do
+        // ring (o slot do cave +0x4E0 tinha só 36B; a telemetria precisa de
+        // mais). Chamado pelo fim do tramp_tr via E9 — rcx=tab_base e rax=op
+        // byte já estabelecidos. rdx/r8/r9 são scratch (contrato já existente).
+        // TELEMETRIA por dispatch: op, target resolvido, expected, current
+        // (pré-reparo), contador, nº de reparos e pc — responde "para onde o
+        // dispatch de um op foi" no caso "1 dispatch e silêncio".
+        //   48 ba <exp_by_op>      movabs rdx,exp_by_op   (10B)
+        //   4c 8b 04 c2            mov (%rdx,%rax,8),%r8 (4B) expected[op]
+        //   4d 85 c0               test %r8,%r8          (3B)
+        //   74 ..                  je done               (2B)
+        //   4c 8b 0c c1            mov (%rcx,%rax,8),%r9 (4B) atual
+        //   4d 39 c8               cmp %r9,%r8           (3B)
+        //   74 ..                  je done               (2B)
+        //   4c 89 04 c1            mov %r8,(%rcx,%rax,8) (4B) restaura
+        //   [57 48 bf <gtel+0x28> 48 ff 07 5f]  incq reparos
+        // done:
+        //   [57 48 bf <gtel> 48 89 07 48 8b 14 c1 48 89 57 08
+        //    4c 89 47 10 4c 89 4f 18 48 ff 47 20 4c 89 5f 30 5f]
+        //   ff 24 c1               jmp *(%rcx,%rax,8)    (3B)
+        let tramp_guard = ring + 0x10500;
+        // Prova de que as ESCRITAS da tabela expected sobreviveram ao resto do
+        // setup: lidas como artefatos no self-check (acima). Regressão medida:
+        // no dispatch, expected[0x3a] já foi lido como ponteiro de heap do jogo
+        // -> o guard "reparou" a tabela VM2 para lixo -> salto -> VM some.
+        let exp28v = expected_fixed[0].to_le_bytes().to_vec();
+        let exp3av = expected_fixed[6].to_le_bytes().to_vec();
+        let gtel = ring + 0x21000; // op | target | exp | cur | count | repairs | pc (movido de 0x3A00)
         let mut tg: Vec<u8> = vec![0x48, 0xba];
         tg.extend_from_slice(&exp_by_op.to_le_bytes());
         tg.extend_from_slice(&[0x4d, 0x8b, 0x04, 0xc2]); // mov (%rdx,%rax,8),%r8
         tg.extend_from_slice(&[0x4d, 0x85, 0xc0]); // test %r8,%r8
         let je1 = tg.len();
         tg.extend_from_slice(&[0x74, 0x00]);
+        // Defesa: só faz "reparo" se o esperado for um endereço plausível do
+        // próprio .so ([base, base+0x6dad000)). Valor corrompido (hash,
+        // ponteiro de heap, 0x2653181878 medido em 2 runs) NÃO é enforced —
+        // a entrada correta da tabela VM2 permanece e o dispatch segue.
+        tg.extend_from_slice(&[0x48, 0xba]);
+        tg.extend_from_slice(&self.alvo.base.to_le_bytes());
+        tg.extend_from_slice(&[0x49, 0x39, 0xd0]); // cmp %r8,%rdx (r8 - base)
+        let jb1 = tg.len();
+        tg.extend_from_slice(&[0x72, 0x00]); // jb skip (r8 < base)
+        tg.extend_from_slice(&[0x48, 0xba]);
+        tg.extend_from_slice(&(self.alvo.base + 0x6dad000).to_le_bytes());
+        tg.extend_from_slice(&[0x49, 0x39, 0xd0]); // cmp %r8,%rdx (r8 - hi)
+        let ja1 = tg.len();
+        tg.extend_from_slice(&[0x77, 0x00]); // ja skip (r8 > hi)
         tg.extend_from_slice(&[0x4c, 0x8b, 0x0c, 0xc1]); // mov (%rcx,%rax,8),%r9
         tg.extend_from_slice(&[0x4d, 0x39, 0xc8]);
         let je2 = tg.len();
         tg.extend_from_slice(&[0x74, 0x00]);
         tg.extend_from_slice(&[0x4c, 0x89, 0x04, 0xc1]);
+        tg.extend_from_slice(&[0x57]); // push %rdi
+        tg.extend_from_slice(&[0x48, 0xbf]);
+        tg.extend_from_slice(&(gtel + 0x28).to_le_bytes());
+        tg.extend_from_slice(&[0x48, 0xff, 0x07]); // incq (%rdi) reparos
+        tg.extend_from_slice(&[0x5f]); // pop %rdi
         let done_off = tg.len();
+        tg.extend_from_slice(&[0x57]); // push %rdi
+        tg.extend_from_slice(&[0x48, 0xbf]);
+        tg.extend_from_slice(&gtel.to_le_bytes());
+        tg.extend_from_slice(&[0x48, 0x89, 0x07]); // mov %rax,(%rdi) op
+        tg.extend_from_slice(&[0x48, 0x8b, 0x14, 0xc1]); // mov (%rcx,%rax,8),%rdx
+        tg.extend_from_slice(&[0x48, 0x89, 0x57, 0x08]); // target
+        tg.extend_from_slice(&[0x4c, 0x89, 0x47, 0x10]); // exp
+        tg.extend_from_slice(&[0x4c, 0x89, 0x4f, 0x18]); // cur
+        tg.extend_from_slice(&[0x48, 0xff, 0x47, 0x20]); // incq count
+        tg.extend_from_slice(&[0x4c, 0x89, 0x5f, 0x30]); // pc = r11
+        tg.extend_from_slice(&[0x5f]); // pop %rdi
         tg.extend_from_slice(&[0xff, 0x24, 0xc1]);
-        // je1/je2 saltam p/ done (fim). rel8 = done_off - (pos_je+2).
+        // je1/je2/jb1/ja1 saltam p/ done (telemetria). rel8 = done_off-(pos+2).
         tg[je1 + 1] = (done_off - (je1 + 2)) as u8;
         tg[je2 + 1] = (done_off - (je2 + 2)) as u8;
+        tg[jb1 + 1] = (done_off - (jb1 + 2)) as u8;
+        tg[ja1 + 1] = (done_off - (ja1 + 2)) as u8;
         self.alvo
             .escrever(tramp_guard, &tg)
             .map_err(|e| ErroMotor::Io(format!("tramp guard: {e}")))?;
         log.push(format!(
-            "guard VM2 genérico: tramp={tramp_guard:#x} len={} esperado[0x28]={e28:#x} esperado[0xcf]={ecf:#x}",
+            "guard VM2 genérico: tramp={tramp_guard:#x} len={} gtel={gtel:#x} esperado[0x28]={e28:#x} esperado[0xcf]={ecf:#x}",
             tg.len(),
             e28 = expected_fixed[0],
             ecf = expected_fixed[2]
@@ -4442,7 +4567,10 @@ impl Motor {
         let slot_epi = ring + 0x3000;
         let slot_re = ring + 0x3008;
         let tramp_epi = self.alvo.base + 0x6da9ec0 + 0x80;
-        let tramp_re = self.alvo.base + 0x6da9ec0 + 0xd8;
+        // re (21B) x lf (28B) em +0xD8/+0xE0 = sobreposição de 13B (o lf,
+        // escrito depois, comia a cauda do re -> gpf no walk de CallInfo
+        // 271ebed). Vai para a região anônima RWX do ring.
+        let tramp_re = ring + 0x10200;
         // (1) E9 rel32 em 35fa168 -> tramp_epi
         let p_epi = self.alvo.base + 0x35fa168;
         let d_epi = (tramp_epi - (p_epi + 5)) as i32;
@@ -4534,6 +4662,14 @@ impl Motor {
         te_tr.extend_from_slice(&[0x48, 0xb9]); // movabs rcx,last
         te_tr.extend_from_slice(&slot_last.to_le_bytes());
         te_tr.extend_from_slice(&[0x4c, 0x89, 0x19]); // mov %r11,(%rcx)
+        // Captura SEGURA (sem deref): [rbp-0xa0] (base do env somada a aux*16).
+        // O deref de [r12+0x10] foi REMOVIDO — no primeiro dispatch r12 pode
+        // ainda ser lixo; o tracer morria ali (b0 nunca gravado -> slot stale 0,
+        // last_pc já gravado) e o VM saía cedo. Regressão da instrumentação.
+        te_tr.extend_from_slice(&[0x48, 0x8b, 0x85, 0x60, 0xff, 0xff, 0xff]); // mov -0xa0(%rbp),%rax
+        te_tr.extend_from_slice(&[0x48, 0xba]); // movabs rdx,slot_env_cb
+        te_tr.extend_from_slice(&(ring + 0x3310).to_le_bytes());
+        te_tr.extend_from_slice(&[0x48, 0x89, 0x02]); // mov %rax,(%rdx)
         te_tr.extend_from_slice(&[0x41, 0x0f, 0xb6, 0x03]); // movzbl (%r11),%eax
         te_tr.extend_from_slice(&[0x48, 0xba]); // movabs rdx,b0
         te_tr.extend_from_slice(&slot_b0.to_le_bytes());
@@ -4545,8 +4681,7 @@ impl Motor {
         // p/ handler via jmp *(%rcx,%rax,8) no fim do guard).
         te_tr.push(0xe9);
         te_tr.extend_from_slice(
-            &((self.alvo.base + 0x6da9ec0 + 0x4e0u64 - (tramp_tr + te_tr.len() as u64 + 4)) as i32)
-                .to_le_bytes(),
+            &((tramp_guard - (tramp_tr + te_tr.len() as u64 + 4)) as i32).to_le_bytes(),
         );
         self.alvo
             .escrever(tramp_tr, &te_tr)
@@ -4728,7 +4863,11 @@ impl Motor {
         let slot_probe = ring + 0x31b8;
         // Bloco livre AX 0x292..0x300 (tramp_fimpro termina 0x291, tramp_mid
         // começa 0x300): probe/res/tft empacotados sem sobrepor.
-        let tramp_probe = self.alvo.base + 0x6da9ec0 + 0x2d4;
+        // probe (39B) não cabe em 0x2d4: o ent (26B, escrito depois) em 0x2e0
+        // sobrescrevia a cauda dele (primeiro_diff=12 no self-check) — e o
+        // probe é justamente o tramp do re-entry do resolver (35fbdac), o
+        // caminho que os runs que falham tomam após o miss do GETGLOBAL.
+        let tramp_probe = ring + 0x10100;
         let p_probe = self.alvo.base + 0x35fbdac;
         let mut pe_probe: Vec<u8> = vec![0xe9];
         pe_probe.extend_from_slice(&((tramp_probe - (p_probe + 5)) as i32).to_le_bytes());
@@ -5044,6 +5183,13 @@ impl Motor {
         self.alvo
             .escrever(hookwin, &vec![0u8; 0x140])
             .map_err(|e| ErroMotor::Io(format!("hookwin: {e}")))?;
+        match self.alvo.bytes(code_base, 16) {
+            Ok(rb) => log.push(format!(
+                "runtime: code PRE-RESUME readback @{code_base:#x}={}",
+                hex(&rb)
+            )),
+            Err(e) => log.push(format!("runtime: code PRE-RESUME readback FALHOU: {e}")),
+        }
         let sites_dbg: Vec<String> = call_sites
             .iter()
             .enumerate()
@@ -5242,13 +5388,22 @@ impl Motor {
         //   off19: movabs rdx,slot | mov (%rdx),%rax (FORÇADO) | log tag |
         //          cmp $8 | jne erro | jmp sucesso
         //   off54: game_tail: cmp $8,[rax+0xc] | jne erro | jmp sucesso
-        let tramp_tft = self.alvo.base + 0x6da9ec0 + 0x2b0;
+        // O tft (70B) não cabe mais no cave: em 0x2b0 ele invadia o probe
+        // (0x2d4) e o ent (0x2e0, escrito DEPOIS) sobrescrevia a CAUDA do tft
+        // (jne/jmp de continuação) com bytes cujos rel32 variam por run ->
+        // flakiness (~1/3 de prints). Vai para a região anônima RWX do ring.
+        let tramp_tft = ring + 0x10000;
         let p_tft = self.alvo.base + 0x2733c26;
         let mut pe_tft: Vec<u8> = vec![0xe9];
         pe_tft.extend_from_slice(&((tramp_tft - (p_tft + 5)) as i32).to_le_bytes());
         self.alvo
             .escrever(p_tft, &pe_tft)
             .map_err(|e| ErroMotor::Io(format!("patch tft: {e}")))?;
+        // Gate por r14==fake_ci (revertido do experimento de flag): a força só
+        // vale quando NÓS chamamos tryfuncTM (rdi/r14 = fake_ci, via
+        // tramp_call); chamadas do PRÓPRIO jogo mantêm a semântica original.
+        // O experimento de flag permanente não moveu a taxa (as falhas nunca
+        // chegam a tryfuncTM) e arriscava sequestrar tryfuncTM do jogo.
         let mut te_tft: Vec<u8> = vec![0x48, 0xb9]; // movabs rcx,fake_ci
         te_tft.extend_from_slice(&fake_ci.to_le_bytes());
         te_tft.extend_from_slice(&[0x4c, 0x39, 0xf1]); // cmp %r14,%rcx
@@ -5280,10 +5435,106 @@ impl Motor {
         let cont_g: i32 =
             (self.alvo.base + 0x2733c2cu64 - (tramp_tft + te_tft.len() as u64 + 4)) as i32;
         te_tft.extend_from_slice(&cont_g.to_le_bytes());
-        debug_assert_eq!(te_tft.len(), 73);
+        debug_assert_eq!(te_tft.len(), 69);
         self.alvo
             .escrever(tramp_tft, &te_tft)
             .map_err(|e| ErroMotor::Io(format!("tramp tft: {e}")))?;
+        // ---- 8d. Marcadores do handler GETGLOBAL (35fa25d): o desfecho
+        // "1 dispatch e silêncio" é indistinguível entre fast-hit, hit com
+        // erro depois e miss+resolver. Aqui o hit (35fa2bb) e o miss
+        // (35fa2cd) ganham contadores próprios; o miss ainda captura os
+        // operandos do check (ci/ctx/desc/ctab/idx/mask/entry/tagv/key/tagk
+        // e o valor da constante) para provar QUAL das três condições falhou.
+        // Slots: contadores 0x3328/0x3330; bloco miss 0x3360..0x33d0;
+        // bloco hit 0x33e0..0x33f0. Tramps na região anônima RWX (ring).
+        let gh_hit_cnt = ring + 0x21038;
+        let gh_miss_cnt = ring + 0x21040;
+        let gh_mbuf = ring + 0x21060;
+        let gh_hbuf = ring + 0x21100;
+        let tramp_ghi = ring + 0x10300; // marcador do fast-hit
+        let tramp_ghm = ring + 0x10400; // marcador do miss
+        let p_ghi = self.alvo.base + 0x35fa2bb;
+        let p_ghm = self.alvo.base + 0x35fa2cd;
+        // HIT: substitui 5B (0f 10 06 0f 11) por jmp; o tramp replaya os dois
+        // movups e volta a 35fa2c1. Só usa rax/rcx/rdx (push/pop).
+        let mut tgh: Vec<u8> = vec![0x50, 0x51, 0x52]; // push rax/rcx/rdx
+        tgh.extend_from_slice(&[0x48, 0xb9]);
+        tgh.extend_from_slice(&gh_hbuf.to_le_bytes());
+        tgh.extend_from_slice(&[0x4c, 0x89, 0x19]); // mov %r11,(%rcx) pc
+        tgh.extend_from_slice(&[0x49, 0x8b, 0x13]); // mov (%r11),%rdx insn
+        tgh.extend_from_slice(&[0x48, 0x89, 0x51, 0x08]); // mov %rdx,8(%rcx)
+        tgh.extend_from_slice(&[0x48, 0xba]);
+        tgh.extend_from_slice(&gh_hit_cnt.to_le_bytes());
+        tgh.extend_from_slice(&[0x48, 0xff, 0x02]); // incq (%rdx)
+        tgh.extend_from_slice(&[0x5a, 0x59, 0x58]); // pop rdx/rcx/rax
+        tgh.extend_from_slice(&[0x0f, 0x10, 0x06]); // replay movups xmm0,(%rsi)
+        tgh.extend_from_slice(&[0x0f, 0x11, 0x01]); // replay movups (%rcx),xmm0
+        tgh.push(0xe9);
+        let back_h: i32 =
+            (self.alvo.base + 0x35fa2c1u64 - (tramp_ghi + tgh.len() as u64 + 4)) as i32;
+        tgh.extend_from_slice(&back_h.to_le_bytes());
+        self.alvo
+            .escrever(tramp_ghi, &tgh)
+            .map_err(|e| ErroMotor::Io(format!("tramp ghi: {e}")))?;
+        let mut pe_h: Vec<u8> = vec![0xe9];
+        pe_h.extend_from_slice(&((tramp_ghi - (p_ghi + 5)) as i32).to_le_bytes());
+        self.alvo
+            .escrever(p_ghi, &pe_h)
+            .map_err(|e| ErroMotor::Io(format!("patch ghi: {e}")))?;
+        // MISS: substitui 5B (48 8d 75 c0 48) por jmp; o tramp captura os
+        // operandos, replaya `lea rsi,[rbp-0x40]` + `mov %rax,(%rsi)` e volta
+        // a 35fa2d4 (rax do pop = desc, exigido pelo replay).
+        let mut tgm: Vec<u8> = vec![0x50, 0x51, 0x52]; // push rax/rcx/rdx
+        tgm.extend_from_slice(&[0x48, 0xb9]);
+        tgm.extend_from_slice(&gh_mbuf.to_le_bytes());
+        tgm.extend_from_slice(&[0x48, 0x89, 0x51, 0x60]); // constptr -> +0x60
+        tgm.extend_from_slice(&[0x48, 0x8b, 0x02]); // mov (%rdx),%rax
+        tgm.extend_from_slice(&[0x48, 0x89, 0x41, 0x68]); // constval -> +0x68
+        tgm.extend_from_slice(&[0x4c, 0x89, 0x19]); // mov %r11,(%rcx) pc
+        tgm.extend_from_slice(&[0x49, 0x8b, 0x13]); // mov (%r11),%rdx insn
+        tgm.extend_from_slice(&[0x48, 0x89, 0x51, 0x08]);
+        tgm.extend_from_slice(&[0x49, 0x8b, 0x55, 0x08]); // mov 8(%r13),%rdx = ci
+        tgm.extend_from_slice(&[0x48, 0x89, 0x51, 0x10]);
+        tgm.extend_from_slice(&[0x4c, 0x89, 0x61, 0x18]); // mov %r12,0x18(%rcx)
+        tgm.extend_from_slice(&[0x49, 0x8b, 0x54, 0x24, 0x10]); // mov 0x10(%r12),%rdx = desc (SIB!)
+        tgm.extend_from_slice(&[0x48, 0x89, 0x51, 0x20]);
+        tgm.extend_from_slice(&[0x48, 0x8b, 0x42, 0x10]); // mov 0x10(%rdx),%rax = ctab
+        tgm.extend_from_slice(&[0x48, 0x89, 0x41, 0x28]);
+        tgm.extend_from_slice(&[0x0f, 0xb6, 0x42, 0x06]); // movzbl 6(%rdx),%eax mask
+        tgm.extend_from_slice(&[0x48, 0x89, 0x41, 0x30]);
+        tgm.extend_from_slice(&[0x89, 0xf8]); // mov %edi,%eax idx
+        tgm.extend_from_slice(&[0x48, 0x89, 0x41, 0x38]);
+        tgm.extend_from_slice(&[0x48, 0xc1, 0xe0, 0x05]); // shl $5,%rax
+        tgm.extend_from_slice(&[0x48, 0x03, 0x41, 0x28]); // add ctab
+        tgm.extend_from_slice(&[0x48, 0x89, 0x41, 0x40]); // entry -> +0x40
+        tgm.extend_from_slice(&[0x8b, 0x50, 0x0c]); // mov 0xc(%rax),%edx tagv
+        tgm.extend_from_slice(&[0x48, 0x89, 0x51, 0x48]);
+        tgm.extend_from_slice(&[0x48, 0x8b, 0x50, 0x10]); // mov 0x10(%rax),%rdx key
+        tgm.extend_from_slice(&[0x48, 0x89, 0x51, 0x50]);
+        tgm.extend_from_slice(&[0x8b, 0x50, 0x1c]); // mov 0x1c(%rax),%edx tagk
+        tgm.extend_from_slice(&[0x48, 0x89, 0x51, 0x58]);
+        tgm.extend_from_slice(&[0x48, 0xba]);
+        tgm.extend_from_slice(&gh_miss_cnt.to_le_bytes());
+        tgm.extend_from_slice(&[0x48, 0xff, 0x02]); // incq (%rdx)
+        tgm.extend_from_slice(&[0x5a, 0x59, 0x58]); // pop rdx/rcx/rax
+        tgm.extend_from_slice(&[0x48, 0x8d, 0x75, 0xc0]); // replay lea
+        tgm.extend_from_slice(&[0x48, 0x89, 0x06]); // replay mov %rax,(%rsi)
+        tgm.push(0xe9);
+        let back_m: i32 =
+            (self.alvo.base + 0x35fa2d4u64 - (tramp_ghm + tgm.len() as u64 + 4)) as i32;
+        tgm.extend_from_slice(&back_m.to_le_bytes());
+        self.alvo
+            .escrever(tramp_ghm, &tgm)
+            .map_err(|e| ErroMotor::Io(format!("tramp ghm: {e}")))?;
+        let mut pe_m: Vec<u8> = vec![0xe9];
+        pe_m.extend_from_slice(&((tramp_ghm - (p_ghm + 5)) as i32).to_le_bytes());
+        self.alvo
+            .escrever(p_ghm, &pe_m)
+            .map_err(|e| ErroMotor::Io(format!("patch ghm: {e}")))?;
+        log.push(format!(
+            "gh: hit@{p_ghi:#x}->{tramp_ghi:#x} miss@{p_ghm:#x}->{tramp_ghm:#x} cnt={gh_hit_cnt:#x}/{gh_miss_cnt:#x} fake_ci={fake_ci:#x}"
+        ));
+        log.push(format!("gh bytes hit={} miss={}", hex(&tgh), hex(&tgm)));
         // Marcador na ENTRADA do tryfuncTM (2733c0f `push %rbp`): loga rsi
         // (TValue) em ring+0x31f8 e o tag [rsi+0xc] em ring+0x31f4 (bytes
         // livres: call_tft só usa 0x31f0..0x31f4). Tramp em AX+0x2e0
@@ -5561,6 +5812,104 @@ impl Motor {
             "tracer: ring={ring:#x} code_base={code_base:#x} stub={}",
             hex(&sb)
         ));
+        // Self-check: os tramps do cave usam espaçamentos pequenos (0x24/0xC
+        // etc.) e tramps grandes se sobrepõem (tft→probe→ent, re→lf).
+        // 1) Prova ESTÁTICA de disjunção: para todo par (i,j), os intervalos
+        //    [addr, addr+len) têm de ser disjuntos — a classe de bug que
+        //    causou os flakes não sobrevive a esta conferência.
+        // 2) Readback: compara cada buffer com o que está na memória e loga a
+        //    primeira divergência (tramp sobrescrito em runtime).
+        let artefatos: [(&str, u64, &Vec<u8>); 36] = [
+            ("epi", tramp_epi, &te),
+            ("re", tramp_re, &tr_),
+            ("tr", tramp_tr, &te_tr),
+            ("pro", tramp_pro, &te_pro),
+            ("call", tramp_call, &te_call),
+            ("fimpro", tramp_fimpro, &te_fp),
+            ("nc", tramp_nc, &te_nc),
+            ("c06", tramp_c06, &te_c06),
+            ("tne", tramp_tne, &te_tne),
+            ("cb", tramp_cb, &te_cb),
+            ("probe", tramp_probe, &te_probe),
+            ("lk2", tramp_lk2, &te_lk2),
+            ("nc2", tramp_nc2, &te_nc2),
+            ("nc3", tramp_nc3, &te_nc3),
+            ("nc4", tramp_nc4, &te_nc4),
+            ("nc5", tramp_nc5, &te_nc5),
+            ("nc6", tramp_nc6, &te_nc6),
+            ("sc", tramp_sc, &te_sc),
+            ("nc7", tramp_nc7, &te_nc7),
+            ("lk", tramp_lk, &te_lk),
+            ("fs", tramp_fs, &te_fs),
+            ("nf", tramp_nf, &te_nf),
+            ("lf", tramp_lf, &te_lf),
+            ("bd", tramp_bd, &te_bd),
+            ("da", tramp_da, &te_da),
+            ("res", tramp_res, &te_res),
+            ("tft", tramp_tft, &te_tft),
+            ("ent", tramp_ent, &te_ent),
+            ("mid", tramp_mid, &tm),
+            ("guard", tramp_guard, &tg),
+            ("ghi", tramp_ghi, &tgh),
+            ("ghm", tramp_ghm, &tgm),
+            ("patch_ghi", p_ghi, &pe_h),
+            ("patch_ghm", p_ghm, &pe_m),
+            ("exp[0x28]", ring + 0x20140, &exp28v),
+            ("exp[0x3a]", ring + 0x201D0, &exp3av),
+        ];
+        let mut sobrepostos = 0usize;
+        for i in 0..artefatos.len() {
+            for j in (i + 1)..artefatos.len() {
+                let (ni, ai, li) = (artefatos[i].0, artefatos[i].1, artefatos[i].2.len() as u64);
+                let (nj, aj, lj) = (artefatos[j].0, artefatos[j].1, artefatos[j].2.len() as u64);
+                if ai < aj + lj && aj < ai + li {
+                    sobrepostos += 1;
+                    log.push(format!(
+                        "tramp sobreposição: {ni}[{ai:#x}..{:#x}) x {nj}[{aj:#x}..{:#x})",
+                        ai + li,
+                        aj + lj
+                    ));
+                }
+            }
+        }
+        log.push(format!(
+            "tramp layout: {} artefatos, {} sobreposições",
+            artefatos.len(),
+            sobrepostos
+        ));
+        for (nome, addr, buf) in artefatos {
+            match self.alvo.bytes(addr, buf.len()) {
+                Ok(rb) => {
+                    if rb == *buf {
+                        log.push(format!("tramp {nome}: readback OK ({}B @{addr:#x})", buf.len()));
+                    } else {
+                        let pos = rb
+                            .iter()
+                            .zip(buf.iter())
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(usize::MAX);
+                        log.push(format!(
+                            "tramp {nome}: CLOBBERED @{addr:#x} len={} primeiro_diff={pos} live={} esperado={}",
+                            buf.len(),
+                            hex(&rb[..rb.len().min(24)]),
+                            hex(&buf[..buf.len().min(24)])
+                        ));
+                    }
+                }
+                Err(e) => log.push(format!("tramp {nome}: readback FALHOU: {e}")),
+            }
+        }
+        {
+            let e28 = self.alvo.u64_em(ring + 0x20140).unwrap_or(0);
+            let e3a = self.alvo.u64_em(ring + 0x201D0).unwrap_or(0);
+            let t3a = self
+                .alvo
+                .u64_em(self.alvo.base + 0x6e8c3c0 + 0x3a * 8)
+                .unwrap_or(0);
+            log.push(format!(
+                "expchk1(pos-selfcheck): exp28={e28:#x} exp3a={e3a:#x} tab3a={t3a:#x}"
+            ));
+        }
 
         // ---- 9. closure principal -> desc/proto sintéticos; empilha em
         // top_antes como TValue {cl, 8}.
@@ -6036,6 +6385,18 @@ impl Motor {
                 protos.len()
             )));
         }
+        {
+            let rg = self.ring.get();
+            let e28 = self.alvo.u64_em(rg + 0x20140).unwrap_or(0);
+            let e3a = self.alvo.u64_em(rg + 0x201D0).unwrap_or(0);
+            let t3a = self
+                .alvo
+                .u64_em(self.alvo.base + 0x6e8c3c0 + 0x3a * 8)
+                .unwrap_or(0);
+            log.push(format!(
+                "expchk2(end-setup): exp28={e28:#x} exp3a={e3a:#x} tab3a={t3a:#x}"
+            ));
+        }
         Ok(())
     }
 
@@ -6508,8 +6869,45 @@ impl Motor {
                     .alvo
                     .u64_em(self.alvo.base + 0x6e8c3c0 + 0xcc * 8)
                     .unwrap_or(0);
+                // Capturas do dispatch do GETGLOBAL (tramp_tr, slots 0x3300..0x3310)
+                let cap_r12 = self.alvo.u64_em(ring + 0x3300).unwrap_or(0);
+                let cap_d10 = self.alvo.u64_em(ring + 0x3308).unwrap_or(0);
+                let cap_env = self.alvo.u64_em(ring + 0x3310).unwrap_or(0);
+                // Marcadores do GETGLOBAL (tramps ghi/ghm): contadores + bloco
+                // do miss (ordem: pc,insn,ci,ctx,desc,ctab,mask,idx,ent,tagv,
+                // key,tagk,constptr,constval).
+                let gh_hit = self.alvo.u64_em(ring + 0x21038).unwrap_or(0);
+                let gh_miss = self.alvo.u64_em(ring + 0x21040).unwrap_or(0);
+                let gh_mpc = self.alvo.u64_em(ring + 0x21060).unwrap_or(0);
+                let gh_minsn = self.alvo.u64_em(ring + 0x21068).unwrap_or(0);
+                let gh_mci = self.alvo.u64_em(ring + 0x21070).unwrap_or(0);
+                let gh_mctx = self.alvo.u64_em(ring + 0x21078).unwrap_or(0);
+                let gh_mdesc = self.alvo.u64_em(ring + 0x21080).unwrap_or(0);
+                let gh_mctab = self.alvo.u64_em(ring + 0x21088).unwrap_or(0);
+                let gh_mmask = self.alvo.u64_em(ring + 0x21090).unwrap_or(0);
+                let gh_midx = self.alvo.u64_em(ring + 0x21098).unwrap_or(0);
+                let gh_ment = self.alvo.u64_em(ring + 0x210A0).unwrap_or(0);
+                let gh_mtagv = self.alvo.u64_em(ring + 0x210A8).unwrap_or(0);
+                let gh_mkey = self.alvo.u64_em(ring + 0x210B0).unwrap_or(0);
+                let gh_mtagk = self.alvo.u64_em(ring + 0x210B8).unwrap_or(0);
+                let gh_mkptr = self.alvo.u64_em(ring + 0x210C0).unwrap_or(0);
+                let gh_mkval = self.alvo.u64_em(ring + 0x210C8).unwrap_or(0);
+                let gh_hpc = self.alvo.u64_em(ring + 0x21100).unwrap_or(0);
+                // Telemetria do guard (gtel): para onde o último dispatch foi.
+                let g_op = self.alvo.u64_em(ring + 0x21000).unwrap_or(0);
+                let g_target = self.alvo.u64_em(ring + 0x21008).unwrap_or(0);
+                let g_exp = self.alvo.u64_em(ring + 0x21010).unwrap_or(0);
+                let g_cur = self.alvo.u64_em(ring + 0x21018).unwrap_or(0);
+                let g_cnt = self.alvo.u64_em(ring + 0x21020).unwrap_or(0);
+                let g_rep = self.alvo.u64_em(ring + 0x21028).unwrap_or(0);
+                let g_pc = self.alvo.u64_em(ring + 0x21030).unwrap_or(0);
+                let exp_3a = self.alvo.u64_em(ring + 0x201D0).unwrap_or(0);
+                let tab_3a = self
+                    .alvo
+                    .u64_em(self.alvo.base + 0x6e8c3c0 + 0x3a * 8)
+                    .unwrap_or(0);
                 log.push(format!(
-                    "tramp_mid pc (0x3070)={m3070:#x} tramp_tr precoce (0x3068): {m3068} C-body={cbody:#x} C-ret={cret:#x} nc_pc={ncpc:#x} nc_r12={ncr12:#x} nc_ci={ncci:#x} nc_obj={ncobj:#x} nc_ent={ncent:#x} nc_r13={ncr13:#x} nalloc={nalloc:#x} Gsalvo={lg18:#x} nc7ent={nc7ent:#x} res_r14([rsi])={res_r14:#x} res_rsi(dest)={res_rsi:#x} res_r14b(35fc0a2)={res_r14b:#x} res_rbxb(35fc0a2)={res_rbxb:#x} tft_rax={tft_rax:#x} tft_tag={tft_tag} call_tft={call_tft} tft_ent={tft_ent:#x} tft_ent_tag={tft_ent_tag} fs_fn={fs_fn:#x} bd_fn={bd_fn:#x} nf_rcx={nf_rcx:#x} nf_rdx={nf_rdx:#x} lf_proto={lf_proto:#x} lk_cb(-0xa0)={lk_cb:#x} probe_cb(-0xa0@35fbdac)={probe_cb:#x} lk_r10={lk_r10:#x} lk_proto(fn+0x18)={lk_proto:#x} f_proto+0x20={f_const:#x} lk2(-0xa0)={lk2_cb:#x} lk2(r10)={lk2_r10:#x} lk2(pc)={lk2_pc:#x} flat[0]={fl0:#x} flat[1]={fl1:#x} tab[0xff]={tab_ff:#x} tab[0x28]={tab_28:#x} tab[0xcc]={tab_cc:#x}"
+                    "tramp_mid pc (0x3070)={m3070:#x} tramp_tr precoce (0x3068): {m3068} C-body={cbody:#x} C-ret={cret:#x} nc_pc={ncpc:#x} nc_r12={ncr12:#x} nc_ci={ncci:#x} nc_obj={ncobj:#x} nc_ent={ncent:#x} nc_r13={ncr13:#x} nalloc={nalloc:#x} Gsalvo={lg18:#x} nc7ent={nc7ent:#x} res_r14([rsi])={res_r14:#x} res_rsi(dest)={res_rsi:#x} res_r14b(35fc0a2)={res_r14b:#x} res_rbxb(35fc0a2)={res_rbxb:#x} tft_rax={tft_rax:#x} tft_tag={tft_tag} call_tft={call_tft} tft_ent={tft_ent:#x} tft_ent_tag={tft_ent_tag} fs_fn={fs_fn:#x} bd_fn={bd_fn:#x} nf_rcx={nf_rcx:#x} nf_rdx={nf_rdx:#x} lf_proto={lf_proto:#x} lk_cb(-0xa0)={lk_cb:#x} probe_cb(-0xa0@35fbdac)={probe_cb:#x} lk_r10={lk_r10:#x} lk_proto(fn+0x18)={lk_proto:#x} f_proto+0x20={f_const:#x} lk2(-0xa0)={lk2_cb:#x} lk2(r10)={lk2_r10:#x} lk2(pc)={lk2_pc:#x} flat[0]={fl0:#x} flat[1]={fl1:#x} tab[0xff]={tab_ff:#x} tab[0x28]={tab_28:#x} tab[0xcc]={tab_cc:#x} cap_r12={cap_r12:#x} cap_d10={cap_d10:#x} cap_env={cap_env:#x} gh_hit={gh_hit} gh_miss={gh_miss} gh_m_pc={gh_mpc:#x} gh_m_insn={gh_minsn:#x} gh_m_ci={gh_mci:#x} gh_m_ctx={gh_mctx:#x} gh_m_desc={gh_mdesc:#x} gh_m_ctab={gh_mctab:#x} gh_m_mask={gh_mmask:#x} gh_m_idx={gh_midx:#x} gh_m_ent={gh_ment:#x} gh_m_tagv={gh_mtagv:#x} gh_m_key={gh_mkey:#x} gh_m_tagk={gh_mtagk:#x} gh_m_kptr={gh_mkptr:#x} gh_m_kval={gh_mkval:#x} gh_h_pc={gh_hpc:#x} g_op={g_op:#x} g_target={g_target:#x} g_exp={g_exp:#x} g_cur={g_cur:#x} g_cnt={g_cnt} g_rep={g_rep} g_pc={g_pc:#x} exp_3a={exp_3a:#x} tab_3a={tab_3a:#x}"
                 ));
                 if let Ok(b) = self.alvo.bytes(self.alvo.base + 0x6da9ec0 + 0x300, 24) {
                     log.push(format!("AX+0x300 mid={}", hex(&b)));
@@ -6627,6 +7025,17 @@ impl Motor {
                         }
                     }
                     let _ = std::fs::write("/tmp/trace.txt", &out);
+                    // Dump COMPLETO do ring pós-run: no setup o ring é zerado e
+                    // só slots conhecidos são escritos — qualquer byte não-zero
+                    // fora das regiões conhecidas = escrita selvagem (a classe
+                    // que corrompe a tabela expected e mata o dispatch).
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let dump = format!("/tmp/ring_post_{ts}.bin");
+                    let _ = std::fs::write(&dump, &rb);
+                    log.push(format!("ring dump -> {dump}"));
                     log.push(format!("tracer: {n} pcs no intervalo de código -> /tmp/trace.txt"));
                 }
             }
