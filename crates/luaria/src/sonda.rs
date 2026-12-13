@@ -3,9 +3,7 @@
 //! função do jogo: `GetService` reentra em `luaD_call`, o stub devolve pelo
 //! catcher e o retorno vai parar no endereço de outra thread.
 
-use crate::engine::{
-    compilar, ErroMotor, Motor, FN_CARREGAR, OFF_NOME, OFF_STACK, OFF_TT, TAM_PROBE, TT_FUNCAO,
-};
+use crate::engine::{compilar, ErroMotor, Motor, OFF_NOME, OFF_STACK, OFF_TT, TAM_PROBE};
 use crate::hook::Hook;
 use crate::remote::Sessao;
 
@@ -42,23 +40,27 @@ impl Motor {
         let stack_antes = self.alvo.u64_em(l + OFF_STACK).unwrap_or(0);
         let cru = compilar(FONTE_SONDA).map_err(|e| ErroMotor::Io(format!("sonda: {e}")))?;
         let mapa = self.mapa_opcodes()?;
-        let b = crate::opcodes::remapear(&cru, &mapa)
+        let src = freio.stub + OFF_SONDA;
+        let mut b = crate::opcodes::remapear(&cru, &mapa)
             .map_err(|e| ErroMotor::Io(format!("sonda remap: {e}")))?;
+        // o loader interno exige o trailer de 40 bytes do container (mesmo caminho do carregar)
+        b.extend_from_slice(&crate::engine::trailer_container(0, 0, 0));
         if b.len() > TAM_PROBE {
             return Err(ErroMotor::Io(format!("probe of {} bytes does not fit in the page", b.len())));
         }
-        let src = freio.stub + OFF_SONDA;
         self.alvo.escrever(src, &b).map_err(|e| ErroMotor::Io(e.to_string()))?;
         let nome = freio.stub + OFF_NOME;
-        let status = sessao
-            .chamar(&self.alvo, self.alvo.base + FN_CARREGAR, [l, nome, src, b.len() as u64, 0, 0], trap, 0)
-            .map_err(|e| ErroMotor::Io(e.to_string()))?;
-        let func = top_antes;
-        let carregou = status == 0 && self.alvo.u32_em(func + OFF_TT).ok() == Some(TT_FUNCAO);
-        if !carregou {
-            self.restaurar_topo(l, top_antes, stack_antes, log);
-            return Ok(None);
-        }
+        let status = self.undump_direto(sessao, freio.stub, nome, src, b.len(), trap)?;
+        log.push(format!("sonda: undump direto status={status}"));
+        // undump é preload-only: a closure é construída à mão (mesmo caminho do carregar)
+        let func = match self.empilhar_closure(sessao, l, top_antes, trap, log) {
+            Ok(f) => f,
+            Err(e) => {
+                log.push(format!("sonda: closure: {e}"));
+                self.restaurar_topo(l, top_antes, stack_antes, log);
+                return Ok(None);
+            }
+        };
         // sem o patch o undump deixa o código permutado e o despacho cai em rip=0
         let patch = self.patchar_codigo(func, &b, None, log);
         if let Err(e) = patch {

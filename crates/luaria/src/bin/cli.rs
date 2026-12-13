@@ -37,6 +37,9 @@ fn main() {
         "opcodes" => cmd_opcodes(&args[1..]),
         "chunk" => cmd_chunk(&args[1..]),
         "callers" => cmd_callers(&args[1..]),
+        "hook-undump" => cmd_hook_undump(&args[1..]),
+        "undump-probe" => cmd_undump_probe(&args[1..]),
+        "state" => cmd_state(&args[1..]),
         _ => {
             uso();
             std::process::exit(2);
@@ -888,6 +891,23 @@ fn cmd_exec(args: &[String]) {
                 println!("[exec] {l}");
             }
             println!("[exec] ok");
+            // RESTAURA JÁ (backup): em LUARIA_RICH o restore pré-soltura dentro
+            // do motor já rodou com as threads paradas; aqui só quando não rodou.
+            if !motor.restaurado.get() {
+                match motor.restaurar_texto() {
+                    Ok(n) => println!("[exec] texto do jogo restaurado ({n} janelas)"),
+                    Err(e) => println!("[exec] WARNING restaurar texto: {e}"),
+                }
+            }
+            // Deixa o jogo vivo por alguns segundos: o anel do CreatorOutput
+            // só dá flush periódico.
+            let settle: u64 = std::env::var("LUARIA_SETTLE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(12);
+            if settle > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(settle));
+            }
             servir_ponte(&motor, args.iter().any(|a| a == "--ficar"));
         }
         Err(e) => erro(&e.to_string()),
@@ -1003,6 +1023,347 @@ fn cmd_opcodes(args: &[String]) {
         println!("{i:2} {nome:16} -> {:#04x}", mapa.por_enum[i]);
     }
 }
+/// Injeta o hook de captura do undump (0x271a0f8): salva rsi (descriptor) em
+/// base+0x6dac800 e rdx (buffer de saída) em base+0x6dac800+16, para o
+/// `carregar` ler o Proto* da desserialização em out+0x10. O trampoline vive
+/// na cave rwx base+0x6dac610 (medida no payload 3222).
+fn cmd_hook_undump(args: &[String]) {
+    let pid: i32 = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--pid="))
+        .and_then(|v| v.parse().ok())
+        .or_else(luaria::process::achar_pid)
+        .unwrap_or_else(|| erro("usage: luaria-cli hook-undump [--pid=N]"));
+    let alvo = luaria::process::Alvo::novo(pid).unwrap_or_else(|e| erro(&format!("could not open pid {pid}: {e}")));
+    let off = 0x271_a0f8u64; // FN_UNDUMP do build 3222
+    let fn_addr = alvo.base + off;
+    let globals = alvo.base + 0x6dac_800; // OFF_GLOBALS_UNDUMP do build 3222
+    let tramp = alvo.base + 0x6dac_610;
+    // prólogo medido do undump 3222: push rbp; mov rsp,rbp; push r15/r14/r13/r12/rbx; sub rsp,0x38
+    let prologo: [u8; 17] = [
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x38,
+    ];
+    let atual = alvo.bytes(fn_addr, 17).unwrap_or_else(|e| erro(&format!("undump unreadable: {e}")));
+    // Reinstalação: se o entry já está patcheado (jmp), o prólogo é o conhecido;
+    // reescreve trampoline+patch de qualquer forma (corrige o back-jump).
+    let ja_patched = atual[0] == 0xe9;
+    if !ja_patched && atual != prologo {
+        let hx: Vec<String> = atual.iter().map(|b| format!("{b:02x}")).collect();
+        erro(&format!("undump prologue mismatch at +{off:#x}: {}", hx.join(" ")));
+    }
+    let cave = alvo.bytes(tramp, 64).unwrap_or_default();
+    if cave.iter().any(|&b| b != 0) {
+        let hx: Vec<String> = cave.iter().map(|b| format!("{b:02x}")).collect();
+        println!("[hook-undump] WARNING: cave at {tramp:#x} is not zero: {}", hx.join(" "));
+    }
+    let paradas = alvo.parar_com_guarda();
+    let mut t: Vec<u8> = Vec::with_capacity(64);
+    // movabs rax, &globals[16]; mov [rax], rdx   (output)
+    t.extend_from_slice(&[0x48, 0xb8]);
+    t.extend_from_slice(&(globals + 16).to_le_bytes());
+    t.extend_from_slice(&[0x48, 0x89, 0x10]);
+    // movabs rax, &globals[0]; mov [rax], rsi    (descriptor)
+    t.extend_from_slice(&[0x48, 0xb8]);
+    t.extend_from_slice(&globals.to_le_bytes());
+    t.extend_from_slice(&[0x48, 0x89, 0x30]);
+    // prólogo roubado + jmp de volta para undump+0x11. O jmp (E9 rel32, 5 bytes)
+    // fica em tramp+t.len(); o rel32 é relativo à PRÓXIMA instrução
+    // (tramp+t.len()+5), então back = destino - (tramp+t.len()+5).
+    t.extend_from_slice(&prologo);
+    let back = (fn_addr + 0x11) as i64 - (tramp + t.len() as u64 + 5) as i64;
+    t.extend_from_slice(&[0xe9]);
+    t.extend_from_slice(&(back as i32).to_le_bytes());
+    // patch no undump: jmp trampoline + nops no resto do prólogo
+    let rel = tramp as i64 - (fn_addr + 5) as i64;
+    let mut patch = vec![0x90u8; 17];
+    patch[0] = 0xe9;
+    patch[1..5].copy_from_slice(&(rel as i32).to_le_bytes());
+    // Hook #2: em 0x25232c4 (logo após `call *0x8(%rax)` do método virtual de
+    // desserialização) rax = Proto* retornado. Em 0x25232c8 `mov 0x0(%r13),%rax`
+    // o sobrescreve. Patchamos 0x25232c4 c/ jmp p/ uma cave que salva rax (Proto)
+    // em globals+40 e o local da stack [rbp-0x38..rbp-0x28] em globals+48..0x70,
+    // depois replaya as instruções roubadas (mov rax,[r13]; cmp rax,[rbp-0x30])
+    // e volta para 0x25232cc (jne).
+    let deser_hook = alvo.base + 0x252_32c4;
+    let deser_cave = alvo.base + 0x6dac_680; // cave após o trampoline do undump
+    let atual2 = alvo.bytes(deser_hook, 5).unwrap_or_default();
+    let ja_patched2 = !atual2.is_empty() && atual2[0] == 0xe9;
+    let mut t2: Vec<u8> = Vec::with_capacity(64);
+    // movabs rcx, &globals[40]; mov [rcx], rax   (rax = Proto)
+    t2.extend_from_slice(&[0x48, 0xb9]);
+    t2.extend_from_slice(&(globals + 40).to_le_bytes());
+    t2.extend_from_slice(&[0x48, 0x89, 0x01]);
+    // mov rdx, rbp; movups xmm0,[rdx-0x38]; movups [rcx+8],xmm0  (local[0..16])
+    t2.extend_from_slice(&[0x48, 0x89, 0xea]);
+    t2.extend_from_slice(&[0x0f, 0x10, 0x42, 0xc8]);
+    t2.extend_from_slice(&[0x0f, 0x11, 0x41, 0x08]);
+    // mov rdx,[rdx-0x28]; mov [rcx+24],rdx        (local[0x10])
+    t2.extend_from_slice(&[0x48, 0x8b, 0x52, 0xd8]);
+    t2.extend_from_slice(&[0x48, 0x89, 0x51, 0x18]);
+    // replay roubado: mov rax,[r13] (49 8b 45 00); cmp rax,[rbp-0x30] (48 3b 45 d0)
+    t2.extend_from_slice(&[0x49, 0x8b, 0x45, 0x00]);
+    t2.extend_from_slice(&[0x48, 0x3b, 0x45, 0xd0]);
+    // jmp de volta para 0x25232cc (jne 25232e0)
+    let back2 = (alvo.base + 0x252_32cc) as i64 - (deser_cave + t2.len() as u64 + 5) as i64;
+    t2.extend_from_slice(&[0xe9]);
+    t2.extend_from_slice(&(back2 as i32).to_le_bytes());
+    let rel2 = deser_cave as i64 - (deser_hook + 5) as i64;
+    let mut patch2 = vec![0x90u8; 5];
+    patch2[0] = 0xe9;
+    patch2[1..5].copy_from_slice(&(rel2 as i32).to_le_bytes());
+    // Hook #3: captura o objeto desserializador (rdi) ANTES do call virtual.
+    // Em 0x25232b5 `mov rdi,[rbp-0x38]` carrega o objeto; em 0x25232b9
+    // `test rdi,rdi; je +6` (5 bytes) é substituído por jmp p/ uma cave que
+    // salva rdi em globals+0x80 e volta p/ 0x25232be (`mov rax,[rdi]`).
+    let obj_hook = alvo.base + 0x252_32b9;
+    let obj_cave = alvo.base + 0x6dac_6b0; // cave livre após deser_cave
+    let mut t3: Vec<u8> = Vec::with_capacity(64);
+    // movabs rcx, &globals[0x80]; mov [rcx], rdi   (obj)
+    t3.extend_from_slice(&[0x48, 0xb9]);
+    t3.extend_from_slice(&(globals + 0x80).to_le_bytes());
+    t3.extend_from_slice(&[0x48, 0x89, 0x39]);
+    // mov rax, [rdi]   (rax = [obj] = vtable no instante do call)
+    t3.extend_from_slice(&[0x48, 0x8b, 0x07]);
+    // movabs rcx, &globals[0x88]; mov [rcx], rax   (vtable)
+    t3.extend_from_slice(&[0x48, 0xb9]);
+    t3.extend_from_slice(&(globals + 0x88).to_le_bytes());
+    t3.extend_from_slice(&[0x48, 0x89, 0x01]);
+    // mov rdx, [rax+8]   (rdx = método virtual)
+    t3.extend_from_slice(&[0x48, 0x8b, 0x50, 0x08]);
+    // movabs rcx, &globals[0x90]; mov [rcx], rdx   (método)
+    t3.extend_from_slice(&[0x48, 0xb9]);
+    t3.extend_from_slice(&(globals + 0x90).to_le_bytes());
+    t3.extend_from_slice(&[0x48, 0x89, 0x11]);
+    // jmp de volta para 0x25232be
+    let back3 = (alvo.base + 0x252_32be) as i64 - (obj_cave + t3.len() as u64 + 5) as i64;
+    t3.extend_from_slice(&[0xe9]);
+    t3.extend_from_slice(&(back3 as i32).to_le_bytes());
+    let rel3 = obj_cave as i64 - (obj_hook + 5) as i64;
+    let mut patch3 = vec![0x90u8; 5];
+    patch3[0] = 0xe9;
+    patch3[1..5].copy_from_slice(&(rel3 as i32).to_le_bytes());
+    let r = (|| {
+        alvo.escrever(tramp, &t)?;
+        alvo.escrever(fn_addr, &patch)?;
+        alvo.escrever(deser_cave, &t2)?;
+        alvo.escrever(deser_hook, &patch2)?;
+        alvo.escrever(obj_cave, &t3)?;
+        alvo.escrever(obj_hook, &patch3)?;
+        // restaura o ret de 252326d (0x25232df) caso um install anterior tenha
+        // deixado um jmp lá — senão o ret cai na cave com r13=tam e dá SIGSEGV.
+        alvo.escrever(alvo.base + 0x252_32df, &[0xc3])
+    })();
+    drop(paradas);
+    r.unwrap_or_else(|e| erro(&format!("write failed: {e}")));
+    println!(
+        "[hook-undump] installed: tramp={tramp:#x} ({} bytes), globals={globals:#x}, undump=+{off:#x}, deser_hook={deser_hook:#x} cave={deser_cave:#x} ({} bytes) obj_hook={obj_hook:#x} obj_cave={obj_cave:#x} ({} bytes) ja_patched2={ja_patched2}",
+        t.len(),
+        t2.len(),
+        t3.len()
+    );
+}
+
+fn hexb(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Bancada de RE do undump: anexa no cliente, para as threads, chama o undump
+/// (ou o FN_CARREGAR) DIRETO com um chunk arbitrário e despeja o buffer de saída
+/// cru + cada slot dereferenciado. Loop de ~1s: sem sonda, sem brake hook, sem
+/// relançar o Mocktail. `--fn=undump` (default) não precisa de lua_State;
+/// `--fn=carregar` varre os registradores da thread atrás de um L plausível e
+/// requer o hook-undump instalado (lê out_ptr de base+0x6dac816).
+fn cmd_undump_probe(args: &[String]) {
+    let pid: i32 = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--pid="))
+        .and_then(|v| v.parse().ok())
+        .or_else(luaria::process::achar_pid)
+        .unwrap_or_else(|| erro("usage: luaria-cli undump-probe [--pid=N] --chunk=FILE [--fn=undump|carregar] [--nome==luaria]"));
+    let chunk_path = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--chunk="))
+        .unwrap_or_else(|| erro("undump-probe requer --chunk=FILE (bytecode compilado)"));
+    let mut chunk = std::fs::read(chunk_path).unwrap_or_else(|e| erro(&format!("could not read {chunk_path}: {e}")));
+    let modo = args.iter().find_map(|a| a.strip_prefix("--fn=")).unwrap_or("undump");
+    let nome_arg = args.iter().find_map(|a| a.strip_prefix("--nome=")).unwrap_or("=luaria");
+    // o loader interno exige o trailer de 40 bytes (A@0, B=A^magic@8, C@16, D@36);
+    // luau-compile --binary não emite, então anexamos (a=c=d=0).
+    if !args.iter().any(|a| a == "--sem-container") && chunk.len() >= 0x28 {
+        let magic: u32 = 0x946ac432;
+        let a: u32 = 0;
+        let b = a ^ magic;
+        let mut tr = Vec::with_capacity(40);
+        tr.extend_from_slice(&a.to_le_bytes());
+        tr.extend_from_slice(&[0u8; 4]);
+        tr.extend_from_slice(&b.to_le_bytes());
+        tr.extend_from_slice(&[0u8; 4]);
+        tr.extend_from_slice(&0u32.to_le_bytes());
+        tr.extend_from_slice(&[0u8; 16]);
+        tr.extend_from_slice(&0u32.to_le_bytes());
+        chunk.extend_from_slice(&tr);
+    }
+
+    let alvo = luaria::process::Alvo::novo(pid).unwrap_or_else(|e| erro(&format!("could not open pid {pid}: {e}")));
+    let elf = luaria::Elf::open(&alvo.caminho).unwrap_or_else(|e| erro(&format!("elf {}: {e}", alvo.caminho)));
+
+    let paradas = alvo.parar_com_guarda();
+    if paradas.tids.is_empty() {
+        erro("no threads stopped");
+    }
+    // thread não-Main com rsp válido (qualquer worker parado serve de trampoline)
+    let tid = paradas
+        .tids
+        .iter()
+        .copied()
+        .find(|t| alvo.nome_thread(*t).map(|n| n != "Main").unwrap_or(true))
+        .unwrap_or(paradas.tids[0]);
+    let sessao = luaria::remote::Sessao::ja_parada(tid).unwrap_or_else(|e| erro(&format!("sessao {tid}: {e}")));
+
+    let trap_pg = alvo.pagina_livre().unwrap_or(alvo.exec.0);
+    let trap = luaria::remote::preparar_trap(&alvo, trap_pg).unwrap_or_else(|e| erro(&format!("trap: {e}")));
+    let tam = chunk.len() + 0x2000;
+    let mmap_off = luaria::plt::Imports::load(&elf)
+        .stub("mmap")
+        .unwrap_or_else(|| erro("payload does not import mmap"));
+    let region = sessao
+        .chamar(&alvo, alvo.base + mmap_off as u64, [0, tam as u64, 3, 0x22, u64::MAX, 0], trap, 0)
+        .unwrap_or_else(|e| erro(&format!("remote mmap failed: {e}")));
+    if region == 0 || region >= 0x8000_0000_0000 {
+        erro(&format!("bad mmap {region:#x}"));
+    }
+    let nome = region + 0x80;
+    let desc = region + 0x100;
+    let out = region + 0x200;
+    let dados = region + 0x1000;
+    alvo.escrever(nome, nome_arg.as_bytes()).unwrap_or_else(|e| erro(&e.to_string()));
+    alvo.escrever(nome + nome_arg.len() as u64, &[0]).ok();
+    let mut d = [0u8; 0x20];
+    d[0..8].copy_from_slice(&nome.to_le_bytes());
+    d[8..16].copy_from_slice(&dados.to_le_bytes());
+    d[16..24].copy_from_slice(&(chunk.len() as u64).to_le_bytes());
+    alvo.escrever(desc, &d).unwrap_or_else(|e| erro(&e.to_string()));
+    alvo.escrever(out, &[0u8; 0x80]).unwrap_or_else(|e| erro(&e.to_string()));
+    alvo.escrever(dados, &chunk).unwrap_or_else(|e| erro(&e.to_string()));
+
+    // anchors do build 3222
+    const FN_CARREGAR: u64 = 0x271_9e6e;
+    const FN_UNDUMP: u64 = 0x271_a0f8;
+    const FN_UNDUMP_CACHE: u64 = 0x744_eb80;
+    const OFF_GLOBALS_UNDUMP: u64 = 0x6dac_800;
+
+    let out_ptr = if modo == "carregar" {
+        let l = achar_lua_state(&alvo, tid).unwrap_or_else(|e| erro(&e));
+        let st = sessao
+            .chamar(&alvo, alvo.base + FN_CARREGAR, [l, nome, dados, chunk.len() as u64, 9, 0], trap, 0)
+            .unwrap_or_else(|e| erro(&format!("FN_CARREGAR: {e}")));
+        println!("[probe] fn=carregar L={l:#x} status={st}");
+        // a cache 4707f50 grava o Proto em base+0x744eb80 (keyed pelo hash); despeja
+        // a estrutura e dereferencia cada slot para achar o Proto.
+        let cache = alvo.base + 0x744_eb80;
+        let cd = alvo.bytes(cache, 0x80).unwrap_or_else(|_| vec![0; 0x80]);
+        println!("[probe] cache[0..0x80]={}", hexb(&cd));
+        for off in (0..0x80u64).step_by(8) {
+            let p = u64::from_le_bytes(cd[off as usize..off as usize + 8].try_into().unwrap());
+            if p >= 0x10_000 && alvo.dentro_do_processo(p) {
+                let t = alvo.bytes(p, 0x20).unwrap_or_else(|_| vec![0; 0x20]);
+                println!("[probe]   cache+{off:#04x} -> {p:#x}: {}", hexb(&t));
+            }
+        }
+        let g = alvo.u64_em(alvo.base + OFF_GLOBALS_UNDUMP + 16).unwrap_or(0);
+        if g != 0 { g } else { out }
+    } else {
+        let st = sessao
+            .chamar(&alvo, alvo.base + FN_UNDUMP, [alvo.base + FN_UNDUMP_CACHE, desc, out, 0, 0, 0], trap, 0)
+            .unwrap_or_else(|e| erro(&format!("undump: {e}")));
+        println!("[probe] fn=undump status={st} region={region:#x} desc={desc:#x} out={out:#x} chunk={} bytes", chunk.len());
+        out
+    };
+
+    let outdump = alvo.bytes(out_ptr, 0x80).unwrap_or_else(|_| vec![0; 0x80]);
+    println!("[probe] out_ptr={out_ptr:#x} out[0..0x80]={}", hexb(&outdump));
+    let trailer = u32::from_le_bytes(outdump[0..4].try_into().unwrap());
+    let magic = u32::from_le_bytes(outdump[4..8].try_into().unwrap());
+    println!("[probe] out+0x00 trailer={trailer:#x} out+0x04 magic={magic:#x}");
+    for off in (0..0x80u64).step_by(8) {
+        let p = u64::from_le_bytes(outdump[off as usize..off as usize + 8].try_into().unwrap());
+        if p >= 0x10_000 && alvo.dentro_do_processo(p) {
+            let t = alvo.bytes(p, 0x20).unwrap_or_else(|_| vec![0; 0x20]);
+            let asc: String = t.iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }).collect();
+            let s = alvo
+                .u32_em(p + 0x14)
+                .ok()
+                .filter(|&len| len > 0 && len < 4096)
+                .and_then(|len| alvo.bytes(p + 0x18, len as usize).ok())
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+                .unwrap_or_default();
+            let extra = if s.is_empty() { String::new() } else { format!(" str={s:?}") };
+            println!("[probe]   out+{off:#04x} -> {p:#x}: {} | {}{extra}", hexb(&t), asc);
+        } else {
+            println!("[probe]   out+{off:#04x} = {p:#x}");
+        }
+    }
+    drop(paradas);
+}
+
+/// Varre os registradores de uma thread parada atrás de um lua_State plausível:
+/// `[L+0x18]` (G) é ponteiro do processo e `[L+0x28]` (top) dentro da pilha.
+fn achar_lua_state(alvo: &luaria::process::Alvo, tid: i32) -> Result<u64, String> {
+    #[repr(C)]
+    struct R {
+        v: [u64; 27],
+    }
+    extern "C" {
+        fn ptrace(req: i32, pid: i32, addr: *mut u8, data: *mut u8) -> i64;
+    }
+    let mut r = R { v: [0; 27] };
+    if unsafe { ptrace(12, tid, std::ptr::null_mut(), &mut r as *mut R as *mut u8) } != 0 {
+        return Err("GETREGS failed".into());
+    }
+    for &v in r.v.iter() {
+        if v < 0x10_000 || !alvo.dentro_do_processo(v) {
+            continue;
+        }
+        let g = alvo.u64_em(v + 0x18).unwrap_or(0);
+        if g == 0 || !alvo.dentro_do_processo(g) {
+            continue;
+        }
+        let top = alvo.u64_em(v + 0x28).unwrap_or(0);
+        let stack = alvo.u64_em(v + 0x30).unwrap_or(0);
+        if top >= stack && top.saturating_sub(stack) <= 0x100_000 {
+            return Ok(v);
+        }
+    }
+    for &v in r.v.iter() {
+        if v < 0x10_000 || !alvo.dentro_do_processo(v) {
+            continue;
+        }
+        let g = alvo.u64_em(v + 0x18).unwrap_or(0);
+        if g != 0 && alvo.dentro_do_processo(g) {
+            return Ok(v);
+        }
+    }
+    Err("no plausible lua_State in thread registers".into())
+}
+
+/// Escreve o estado atual (pid/base/hook) em /tmp/luaria-state.json para um
+/// relançamento não precisar re-derivá-los.
+fn cmd_state(_args: &[String]) {
+    let pid = luaria::process::achar_pid().unwrap_or_else(|| erro("no payload process"));
+    let alvo = luaria::process::Alvo::novo(pid).unwrap_or_else(|e| erro(&e.to_string()));
+    let entry = alvo.bytes(alvo.base + 0x271_a0f8, 1).map(|b| b[0]).unwrap_or(0);
+    let hook = if entry == 0xe9 { "installed" } else { "absent" };
+    let json = format!(
+        "{{\"pid\":{},\"base\":\"{:#x}\",\"hook_undump\":\"{}\",\"threads\":{}}}",
+        pid,
+        alvo.base,
+        hook,
+        alvo.tids().len()
+    );
+    std::fs::write("/tmp/luaria-state.json", &json).ok();
+    println!("{json}");
+}
+
 /// Executa o script a cada `--intervalo` segundos com UM Motor só, até `--max`
 /// execuções. Serve para medir a troca de jogo: o cliente é fechado e reaberto
 /// por fora e o motor tem que se recuperar sozinho. `{N}` no script vira o
