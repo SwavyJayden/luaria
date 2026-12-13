@@ -88,6 +88,13 @@ pub fn linha_do_usuario() -> usize {
 /// Tamanho da região de dados mapeada no cliente para o chunk.
 pub(crate) const TAM_REGIAO: usize = 0x20_0000;
 
+/// Tamanho da região anônima RWX dedicada ao runtime do motor (ring 0x80000 +
+/// flat + pfake). NÃO pode ficar na página do stub (5 páginas dentro do
+/// próprio libroblox.so): escrever o ring de 0x80000 ali grava por cima de
+/// .rodata/.gcc_except_table do .so (o pfake caía em .gcc_except_table) e o
+/// IoEvLoop lia a LSDA corrompida e saltava para o stub -> GP fault pós-exec.
+pub(crate) const TAM_RING: usize = 0x9_0000;
+
 /// Quantas vezes o motor reaproveita o freio quando a thread freada não serve
 /// (o cliente sobrevive ao SIGSEGV: a chamada remota roda na thread do hook).
 const TENTATIVAS: u32 = 3;
@@ -163,6 +170,9 @@ pub struct Motor {
     pub identidade: crate::estado_jogo::Identidade,
     /// Região mmap no cliente onde o chunk é escrito (0 = ainda não criada).
     pub regiao: std::cell::Cell<u64>,
+    /// Região mmap anônima RWX dedicada ao runtime do motor (ring + flat +
+    /// pfake). Fica fora do .so de propósito (ver `TAM_RING`). 0 = não criada.
+    pub ring: std::cell::Cell<u64>,
     pub indice: crate::eh_frame::Indice,
     /// Primeiros bytes da seção de código do último chunk compilado: serve para
     /// localizar o campo `code` do Proto em runtime (o offset muda por build).
@@ -270,6 +280,7 @@ impl Motor {
             indice,
             estados: Default::default(),
             regiao: Default::default(),
+            ring: Default::default(),
             identidade: Identidade {
                 pid,
                 inicio: crate::process::inicio_do_processo(pid).unwrap_or(0),
@@ -3465,14 +3476,36 @@ impl Motor {
         // tv_base; dentro do ring (zona só-do-motor, hist/markers sobrevivem
         // ao run) fica estável.
         let ctab = al(tv_base + N_RESUME * 16 + 0x100, 0x40);
-        let ring = al(ctab + 0x2000, 0x40);
-        let flat = ring + 0x6000;
         if ctab + 0x2000 > stub + 0x5000 {
             return Err(ErroMotor::Io(format!(
                 "runtime: layout estoura a página (ctab={ctab:#x} fim={:#x})",
                 ctab + 0x2000
             )));
         }
+        // O ring (0x80000) + flat + pfake NÃO cabem nas 5 páginas do stub, que
+        // vivem dentro do livroblox.so. Escrevê-los ali gravava 0x80000 bytes
+        // sobre .rodata/.gcc_except_table do próprio .so (pfake caía em
+        // .gcc_except_table); ao soltar as threads o IoEvLoop lia a LSDA
+        // corrompida e saltava para o stub -> GP fault pós-exec. Aloca região
+        // anônima RWX dedicada (pfake-0x50 precisa ser executável: o RETURN
+        // final do main tailcalla para lá). Reusa entre execuções do mesmo Motor.
+        let ring = if std::env::var("LUARIA_RING_SO").is_ok() {
+            // A/B de diagnóstico: colocação antiga (dentro do .so) — só para
+            // medir se a realocação para região anônima muda a taxa de sucesso.
+            log.push("runtime: ring DENTRO do .so (LUARIA_RING_SO, A/B)".into());
+            al(ctab + 0x2000, 0x40)
+        } else {
+            let cache = self.ring.get();
+            if cache != 0 && self.alvo.bytes(cache, 16).is_ok() {
+                cache
+            } else {
+                let r = self.mmap_anonimo(sessao, trap, TAM_RING, PROT_RWX)?;
+                self.ring.set(r);
+                log.push(format!("runtime: ring anon RWX em {r:#x} ({TAM_RING:#x} bytes)"));
+                r
+            }
+        };
+        let flat = ring + 0x6000;
         log.push(format!(
             "runtime: str={str_base:#x} code={code_base:#x} protos={protos_base:#x} desc={desc:#x} envs={envs_base:#x} parrs={parrs_base:#x} ctab={ctab:#x}"
         ));
