@@ -1619,6 +1619,21 @@ impl Motor {
                 log.push(format!("probe: carregar ok, func={func:#x} assinatura={}", hex(&assinatura)));
                 return Ok(());
             }
+            // M1 do caminho SCHEDULER: o carregar já entregou a closure ao
+            // spawn do jogo (base+0x276d2b8). Aqui só devolvemos dados/texto do
+            // jogo (como no RICH) e saímos — SEM estacionar nem forçar worker.
+            if std::env::var("LUARIA_SPAWN").is_ok() {
+                match self.restaurar_dados() {
+                    Ok(n) => log.push(format!("spawn M1: dados restaurados ({n} células)")),
+                    Err(e) => log.push(format!("spawn M1: WARNING restaurar dados: {e}")),
+                }
+                match self.restaurar_texto_parado() {
+                    Ok(n) => log.push(format!("spawn M1: texto restaurado ({n} janelas)")),
+                    Err(e) => log.push(format!("spawn M1: WARNING restaurar texto: {e}")),
+                }
+                self.restaurado.set(true);
+                return Ok(());
+            }
             if self.direct_call_ok.get() {
                 log.push("direct-call ok; rodando corpo do chunk no VM tambem".into());
             }
@@ -1985,6 +2000,58 @@ impl Motor {
             f = cand;
             cl = self.alvo.u64_em(cand).unwrap_or(0);
             tt = 8;
+        }
+        // ---- M1 (LUARIA_SPAWN=1): caminho do SCHEDULER. Em vez de estacionar
+        // um worker e forçar um frame sintético (que é o que cria a vítima do
+        // GC invisível), entrega a closure já carregada ao `spawn` interno do
+        // cliente (base+0x276d2b8): o scheduler do PRÓPRIO jogo roda o chunk
+        // numa thread dele. Convenção (confirmada no código do spawn:
+        // gettop=([L+0x20]-[L+0x28])>>4, e no comentário do loadsafe):
+        // [L+0x20]=top, [L+0x28]=base; arg1 = [base+0].
+        if std::env::var("LUARIA_SPAWN").is_ok() {
+            let t20 = self.alvo.u64_em(l + 0x20).unwrap_or(0);
+            let t28 = self.alvo.u64_em(l + 0x28).unwrap_or(0);
+            let a1 = self.alvo.u64_em(t28).unwrap_or(0);
+            log.push(format!(
+                "spawn M1: L={l:#x} top[+0x20]={t20:#x} base[+0x28]={t28:#x} arg1[base]={a1:#x} cl={cl:#x} gettop={}",
+                t20.wrapping_sub(t28) / 16
+            ));
+            let mut tv: Vec<u8> = cl.to_le_bytes().to_vec();
+            tv.extend_from_slice(&[0, 0, 0, 0]);
+            tv.extend_from_slice(&8u32.to_le_bytes()); // tt = FUNCTION(8) em +0xC
+            // Guarda o conteúdo original do slot arg1 e o top: o spawn COPIA a
+            // função para uma corrotina própria, então depois da chamada a
+            // pilha do jogo pode (e deve) voltar ao estado original — senão o
+            // reportador de erro do jogo anda por cima da NOSSA closure e
+            // morre em 0x35f6228 (medido 4/4).
+            let orig_arg1 = self.alvo.bytes(t28, 16).unwrap_or_default();
+            if self.alvo.escrever(t28, &tv).is_ok() {
+                let _ = self
+                    .alvo
+                    .escrever(l + 0x20, &(t28 + 0x10).to_le_bytes());
+                log.push(format!("spawn M1: arg1<-{cl:#x} top<-{:#x}", t28 + 0x10));
+            } else {
+                log.push("spawn M1: escrever arg1 FALHOU".into());
+            }
+            match sessao.chamar(
+                &self.alvo,
+                self.alvo.base + 0x276d2b8,
+                [l, 0, 0, 0, 0, 0],
+                trap,
+                0,
+            ) {
+                Ok(r) => log.push(format!("spawn M1: spawn(L) ret={r:#x}")),
+                Err(e) => log.push(format!("spawn M1: spawn(L) FALHOU: {e}")),
+            }
+            // Desfaz as DUAS escritas (arg1 + top): a função já está na
+            // corrotina do scheduler; a pilha do jogo fica como estava.
+            if orig_arg1.len() == 16 {
+                let _ = self.alvo.escrever(t28, &orig_arg1);
+            }
+            let _ = self.alvo.escrever(l + 0x20, &t20.to_le_bytes());
+            log.push("spawn M1: arg1/top restaurados".into());
+            // carregar devolve (closure, assinatura da janela de L p/ restore).
+            return Ok((f, self.assinatura.borrow().clone()));
         }
         // loadsafe empilha a closure em [L+0x20] (setclvalue + incr_top em
         // 0x360a011..0x360a05d): o TValue está em [L+0x20]-16, não em
@@ -4385,6 +4452,23 @@ impl Motor {
         )
         .ok();
         self.alvo.escrever(pfake + 0x20, &env_main.to_le_bytes()).ok();
+        // Defesa do REPORTADOR DE ERRO do jogo (o crash pós-print em 0x35f6228):
+        // quando o chunk levanta erro, o reportador anda ci->proto (o nosso
+        // pfake) e lê [proto+0x30] como ponteiro da info de linha; estava 0 ->
+        // `mov ecx,[rdx+0x14]` com rdx=0 -> segfault AT 0x14 (o endereço do
+        // fault no dmesg é literalmente 14). Aponta para um buffer de zeros
+        // legível no ring: linha 0 neutra, erro vira mensagem em vez de crash.
+        let errbuf = ring + 0x12000;
+        self.alvo.escrever(pfake + 0x30, &errbuf.to_le_bytes()).ok();
+        if desc > 0x1000 {
+            self.alvo.escrever(desc + 0x30, &errbuf.to_le_bytes()).ok();
+        }
+        // Rede mais ampla: o fault em 0x14 voltou mesmo com pfake/desc cobertos
+        // -> há outro nó (closure, proto do arena). Cobre +0x30 de todos eles.
+        for alvo in [cl_u + 0x30, protos_base + 0x30] {
+            self.alvo.escrever(alvo, &errbuf.to_le_bytes()).ok();
+        }
+        log.push(format!("proto anti-crash: [pfake+0x30]=[desc+0x30]=[cl_u+0x30]=[protos+0x30]={errbuf:#x}"));
         self.alvo.escrever(pfake + 0x28, &resume_pc.to_le_bytes()).ok();
         self.alvo.escrever(pfake + 0x38, &resume_pc.to_le_bytes()).ok();
         // marcador de retomada: pfake+0x60 recebe r11 no dispatch (patch abaixo)
@@ -5322,6 +5406,11 @@ impl Motor {
         let mark1 = ring + 0x1000;
         let fake_ci = ring + 0x3150;
         let a_lua = lua_site.map(|&(_, a_l, _, _)| a_l).unwrap_or(0);
+        // Nós da cadeia do reportador de erro: +0x10 (proto-ish) e +0x30 —
+        // aponta para o buffer de zeros (evita o null-deref "segfault at 14"
+        // em 0x35f6228 quando o jogo caminha a NOSSA estrutura).
+        let _ = self.alvo.escrever(fake_ci + 0x10, &(ring + 0x12000).to_le_bytes());
+        let _ = self.alvo.escrever(fake_ci + 0x30, &(ring + 0x12000).to_le_bytes());
         self.alvo
             .escrever(fake_ci + 0x18, &(top_antes + a_lua as u64 * 16).to_le_bytes())
             .ok();
