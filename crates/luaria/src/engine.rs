@@ -1056,37 +1056,84 @@ impl Motor {
             // stub: é a dona do lua_State da chamada freada. Os slots do stub
             // são globais — qualquer outra entrada em luaD_call os regrava —
             // então os argumentos têm de vir dos registradores dela.
-            let mut tid_opt = self.thread_em_pausa(paradas, freio.stub);
+            let evitar_ls = std::env::var("LUARIA_EVITAR_LOADSAFE").is_ok();
+            let mut tid_opt = None;
+            // Seleção com filtro: prefere workers pausados SEM frames de
+            // loadsafe na pilha nativa — o contexto de carga em voo é a vítima
+            // do GC durante nosso carregar (H1 confirmado ao vivo). Sem
+            // candidato limpo, volta atrás e aceita qualquer um.
+            for round in [true, false] {
+                if !evitar_ls && round {
+                    break;
+                }
+                for &t in paradas {
+                    let Some(r) = regs_completos(t) else { continue };
+                    let Some(off) = r[16].checked_sub(freio.stub) else { continue };
+                    if !(crate::hook::SPIN_INICIO..crate::hook::SPIN_FIM).contains(&off) {
+                        continue;
+                    }
+                    let nls = self.n_loadsafe_frames(&r);
+                    if round && nls > 0 {
+                        log.push(format!("thread {t} mid-loadsafe ({nls} frames) — pulado"));
+                        continue;
+                    }
+                    tid_opt = Some(t);
+                    break;
+                }
+                if tid_opt.is_some() {
+                    break;
+                }
+            }
             if tid_opt.is_none() {
                 // Jogo ocioso: nenhum worker entrou no luaD_call desde o arm.
                 // Força um worker não-Main a entrar: salva os regs, reposiciona
                 // rip na entrada do hook com (L, argv, nres) e deixa correr —
                 // ele bate no prologo do stub e gira no laço de pausa.
-                for &t in paradas {
-                    let Some(r) = regs_completos(t) else { continue };
-                    let l = r[14];
-                    if l < 0x1000 {
-                        continue;
+                // Prefere workers do jogo (RBX Worker*): as threads do mocktail
+                // já são ptraced pelo injetor e GETREGS falha nelas.
+                let nomes: Vec<(i32, String)> = paradas
+                    .iter()
+                    .map(|&t| (t, self.alvo.nome_thread(t).unwrap_or_default()))
+                    .collect();
+                for worker_first in [true, false] {
+                    for &(t, ref nome) in &nomes {
+                        let eh_worker = nome.starts_with("RBX Worker");
+                        if worker_first != eh_worker {
+                            continue;
+                        }
+                        let Some(r) = regs_completos(t) else { continue };
+                        let l = r[14];
+                        if l < 0x1000 {
+                            continue;
+                        }
+                        if nome == "Main" {
+                            continue;
+                        }
+                        if std::env::var("LUARIA_EVITAR_LOADSAFE").is_ok()
+                            && self.n_loadsafe_frames(&r) > 0
+                        {
+                            continue;
+                        }
+                        let orig = r;
+                        let mut nr = r;
+                        nr[16] = freio.fn_addr; // rip
+                        nr[14] = l;            // rdi = L
+                        nr[13] = freio.stub + 0x800; // rsi = argv (slot OFF_ARGS)
+                        nr[12] = 1;            // rdx = nres
+                        if crate::remote::setregs(t, &unsafe { std::mem::transmute::<[u64; 27], crate::remote::Regs>(nr) }).is_err() {
+                            continue;
+                        }
+                        if crate::remote::continuar(t).is_err() {
+                            continue;
+                        }
+                        forcada = Some((t, orig));
+                        tid_opt = Some(t);
+                        log.push(format!("thread {t} forçada no luaD_call (L={l:#x})"));
+                        break;
                     }
-                    if self.alvo.nome_thread(t).as_deref() == Some("Main") {
-                        continue;
+                    if tid_opt.is_some() {
+                        break;
                     }
-                    let orig = r;
-                    let mut nr = r;
-                    nr[16] = freio.fn_addr; // rip
-                    nr[14] = l;            // rdi = L
-                    nr[13] = freio.stub + 0x800; // rsi = argv (slot OFF_ARGS)
-                    nr[12] = 1;            // rdx = nres
-                    if crate::remote::setregs(t, &unsafe { std::mem::transmute::<[u64; 27], crate::remote::Regs>(nr) }).is_err() {
-                        continue;
-                    }
-                    if crate::remote::continuar(t).is_err() {
-                        continue;
-                    }
-                    forcada = Some((t, orig));
-                    tid_opt = Some(t);
-                    log.push(format!("thread {t} forçada no luaD_call (L={l:#x})"));
-                    break;
                 }
                 // espera ela chegar ao laço de pausa (flag=4)
                 if tid_opt.is_some() {
@@ -1212,6 +1259,46 @@ impl Motor {
             ));
             let t20_pre = self.alvo.u64_em(l + 0x20).unwrap_or(0);
             log.push(format!("top={top_antes:#x} base={base:#x} stack={stack:#x} argv={argv:#x} nres={nres} t20_pre={t20_pre:#x}"));
+            // Classificação do frame nativo do worker emprestado: [rbp-0x158] é
+            // o cache r12 do loadsafe; onde ele aponta decide H2 (native-stack)
+            // vs H1/H3 (heap/vm-buffer).
+            let rbp_nat = regs[4];
+            let rsp_nat = regs[19];
+            if rbp_nat > 0x1000 {
+                let r12_val = self.alvo.u64_em(rbp_nat.wrapping_sub(0x158)).unwrap_or(0);
+                let classe = if r12_val >= stack && r12_val.saturating_sub(stack) < 0x10_0000 {
+                    "vm-buffer"
+                } else if r12_val >= rsp_nat.wrapping_sub(0x20_0000) && r12_val <= rbp_nat + 0x10_0000 {
+                    "native-stack"
+                } else if r12_val > 0x1000 {
+                    "heap"
+                } else {
+                    "zero"
+                };
+                log.push(format!(
+                    "native frame: rbp={rbp_nat:#x} rsp={rsp_nat:#x} [rbp-0x158]={r12_val:#x} class={classe}"
+                ));
+            }
+            // (d) Seleção de worker ocioso: conta frames de retorno do loadsafe
+            // (0x3608610..0x360a095) na pilha nativa. >0 = worker com carga de
+            // script em voo — contexto não-raiz que o GC devora durante nosso
+            // carregar (H1 confirmado ao vivo).
+            let ls_lo = self.alvo.base + 0x3608610;
+            let ls_hi = self.alvo.base + 0x360a095;
+            let mut n_loadsafe = 0usize;
+            if rsp_nat > 0x1000 && rbp_nat > 0x1000 && rsp_nat < rbp_nat + 0x10_0000 {
+                let ini = rsp_nat.wrapping_sub(0x10000);
+                let fim = (rbp_nat + 0x200).min(ini + 0x20000);
+                if let Ok(b) = self.alvo.bytes(ini, (fim - ini) as usize) {
+                    for w in b.chunks_exact(8) {
+                        let q = u64::from_le_bytes(w.try_into().unwrap());
+                        if q >= ls_lo && q < ls_hi {
+                            n_loadsafe += 1;
+                        }
+                    }
+                }
+            }
+            log.push(format!("loadsafe frames na pilha nativa: {n_loadsafe}"));
             if std::env::var("LUARIA_DIAG").is_ok() {
                 for off in (0..0xa0u64).step_by(8) {
                     log.push(format!("  L+{off:#04x} = {:#018x}", self.alvo.u64_em(l + off).unwrap_or(0)));
@@ -1286,6 +1373,27 @@ impl Motor {
                 log.push(format!("place change detected: now PlaceId {place}"));
             }
 
+            // Gate de bissecção em três níveis (Hydrogen exp#4): só
+            // borrow/resume — sem natives, sem carregar, sem closure. Se
+            // morrer assim, a culpa é do ciclo de pausa/retomada ou dos hooks;
+            // se sobreviver e SEM_EXEC morrer, é carregar/montar_runtime/patches.
+            if std::env::var("LUARIA_SEM_ZEROEXEC").is_ok() {
+                log.push("SEM_ZEROEXEC: borrow/resume only — sem carregar, sem closure".into());
+                if std::env::var("LUARIA_RICH").is_ok() {
+                    match self.restaurar_dados() {
+                        Ok(n) => log.push(format!("dados do jogo restaurados ({n} células)")),
+                        Err(e) => log.push(format!("WARNING restaurar dados: {e}")),
+                    }
+                    match self.restaurar_texto_parado() {
+                        Ok(n) => log.push(format!(
+                            "texto do jogo restaurado antes de soltar threads ({n} janelas)"
+                        )),
+                        Err(e) => log.push(format!("WARNING restaurar texto: {e}")),
+                    }
+                    self.restaurado.set(true);
+                }
+                return Ok(());
+            }
             let nativas = self.preparar_nativas(&sessao, trap, freio.stub, log);
             let src_addr = self.regiao_dados(&sessao, freio.stub, trap)?;
             self.alvo.escrever(src_addr, chunk).map_err(|e| ErroMotor::Io(e.to_string()))?;
@@ -1419,8 +1527,16 @@ impl Motor {
         // células do JOGO: snapshot pra devolver no fim da execução.
         self.salvaguarda(cache_flag, 8);
         self.salvaguarda(cache_obj, 0x70);
-        self.alvo.escrever(cache_flag, &[0u8]).ok();
-        self.alvo.escrever(cache_obj, &[0u8; 0x70]).ok();
+        if std::env::var("LUARIA_SEM_ZEROCACHE").is_err() {
+            self.alvo.escrever(cache_flag, &[0u8]).ok();
+            self.alvo.escrever(cache_obj, &[0u8; 0x70]).ok();
+        } else {
+            // O loadsafe do worker emprestado mantém o contexto de carga em voo
+            // apontando por esta cadeia; zerá-la desgrava o objeto do GC e ele
+            // é coletado/reaproveitado durante o nosso carregar (H1 confirmado:
+            // [r12+0x20] vira lixo pós-run). Intacto = objeto sobrevive.
+            log.push("SEM_ZEROCACHE: cache obj/flag intactos (contexto do load em voo preservado)".into());
+        }
         log.push("cache do loadsafe reinicializada (forma A forçada)".into());
         // LUARIA_PI_PATCH (default ON): o conversor de bytecode do loadsafe usa a
         // tabela π em base+0x74b09c (256 bytes, serialized->exec). Reescrevemos
@@ -5931,6 +6047,55 @@ impl Motor {
             hex(&l_antes),
             hex(&ci_dados_antes)
         ));
+        // Frame nativo do worker emprestado: captura rbp e o cache r12 do
+        // loadsafe ANTES da execução para comparar depois (H2: nossos writes
+        // atingem o frame nativo? H3: a pilha da VM se move durante o run?).
+        let rbp_pre = regs_completos(tid).map(|r| r[4]).unwrap_or(0);
+        let r12_pre = if rbp_pre > 0x1000 {
+            self.alvo.u64_em(rbp_pre.wrapping_sub(0x158)).unwrap_or(0)
+        } else {
+            0
+        };
+        log.push(format!(
+            "pre-call native: rbp={rbp_pre:#x} [rbp-0x158]={r12_pre:#x} stack_antes={stack_antes:#x}"
+        ));
+        // Dump cru do global_State (G=[L+0x18]) para caçar o switch de pausa do
+        // GC: totalbytes em G+0x10, thresholds, estado incremental, stepmul.
+        if std::env::var("LUARIA_DUMP_G").is_ok() {
+            let g_pre = self.alvo.u64_em(l + 0x18).unwrap_or(0);
+            if g_pre > 0x1000 {
+                if let Ok(b) = self.alvo.bytes(g_pre, 0x800) {
+                    for (i, chunk) in b.chunks(32).enumerate() {
+                        log.push(format!(
+                            "G+{:#05x}: {}",
+                            i * 32,
+                            chunk.iter().map(|x| format!("{x:02x}")).collect::<String>()
+                        ));
+                    }
+                }
+            }
+        }
+        // Snapshot do contexto de carga do loadsafe: [rbp-0x158] é o 1º argumento
+        // do loadsafe (salvo em 3608650) e no crash 360a016 é recarregado como L
+        // do newLclosure. É ponteiro interior não-alinhado para um buffer heap
+        // referenciado só pelo frame nativo suspenso — invisível ao GC, que o
+        // libera e reaproveita durante nosso carregar ([r12+0x20] vira bytes de
+        // string). Copiamos 0x200 bytes ANTES do run e devolvemos DEPOIS dos
+        // restores: o contexto revive mesmo se a memória foi realocada.
+        let r12_snap = if r12_pre > 0x1000 && std::env::var("LUARIA_SNAP_R12").is_ok() {
+            match self.alvo.bytes(r12_pre, 0x200) {
+                Ok(b) => {
+                    log.push(format!("r12 ctx snapshot: {} bytes de {r12_pre:#x}", b.len()));
+                    Some(b)
+                }
+                Err(e) => {
+                    log.push(format!("r12 ctx snapshot FALHOU: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Snapshot da janela da pilha que o frame sintético clobbera. O worker
         // dono do L estava interrompido no meio de loadsafe/VM — o cursor
         // [r12+0x20] e a CallInfo corrente vivem nesta faixa.
@@ -6345,6 +6510,40 @@ impl Motor {
                 stack_win_antes.is_empty()
             ));
         }
+        // Revive o contexto de carga do loadsafe: devolve os 0x200 bytes do
+        // buffer [rbp-0x158] como estavam no pause. Se o GC reaproveitou a
+        // memória, sobrescreve o lixo por cima — o cursor +0x20 volta a ser
+        // gravável e o newLclosure de 360a016 não morre.
+        if let Some(b) = &r12_snap {
+            if r12_pre > 0x1000 {
+                match self.alvo.escrever(r12_pre, b) {
+                    Ok(()) => log.push(format!(
+                        "r12 ctx restaurado: {} bytes em {r12_pre:#x}",
+                        b.len()
+                    )),
+                    Err(e) => log.push(format!("r12 ctx restore FALHOU: {e}")),
+                }
+            }
+        }
+        // Veredito H2 vs H3: a pilha da VM se moveu durante o run? O frame
+        // nativo do loadsafe ([rbp-0x158] e [r12+0x20]) sobreviveu aos nossos
+        // writes? Estado final é o que o worker retoma.
+        if stack_depois != stack_antes && stack_depois != 0 {
+            log.push(format!(
+                "STACK MOVIDA no run: {stack_antes:#x} -> {stack_depois:#x} (realloc; l_antes writeback reponta o buffer velho)"
+            ));
+        }
+        if rbp_pre > 0x1000 {
+            let r12_pos = self.alvo.u64_em(rbp_pre.wrapping_sub(0x158)).unwrap_or(0);
+            let campo = if r12_pos > 0x1000 {
+                self.alvo.u64_em(r12_pos.wrapping_add(0x20)).unwrap_or(0xdead_dead)
+            } else {
+                0
+            };
+            log.push(format!(
+                "post-call native: [rbp-0x158]={r12_pos:#x} (pre={r12_pre:#x}) [r12+0x20]={campo:#x}"
+            ));
+        }
         self.restaurar_topo(l, top_antes, stack_antes, log);
         for (i, p) in (func..func + 16 * 3).step_by(16).enumerate() {
             let val = self.alvo.u64_em(p).unwrap_or(0);
@@ -6557,6 +6756,29 @@ impl Motor {
     /// A thread parada *dentro do laço de pausa* do stub. É a única que executa
     /// o bloco de spin (as demais saem na primeira checagem e pulam para `SPIN_FIM`), então
     /// é ela que segura os registradores da chamada freada.
+    /// Quantos endereços de retorno do loadsafe (0x3608610..0x360a095) há na
+    /// pilha nativa da thread — >0 = worker com carga de script em voo.
+    fn n_loadsafe_frames(&self, r: &[u64; 27]) -> usize {
+        let rbp = r[4];
+        let rsp = r[19];
+        if rbp < 0x1000 || rsp < 0x1000 || rsp >= rbp + 0x10_0000 {
+            return 0;
+        }
+        let lo = self.alvo.base + 0x3608610;
+        let hi = self.alvo.base + 0x360a095;
+        let ini = rsp.wrapping_sub(0x10000);
+        let fim = (rbp + 0x200).min(ini + 0x20000);
+        let Ok(b) = self.alvo.bytes(ini, (fim - ini) as usize) else {
+            return 0;
+        };
+        b.chunks_exact(8)
+            .filter(|w| {
+                let q = u64::from_le_bytes((*w).try_into().unwrap());
+                q >= lo && q < hi
+            })
+            .count()
+    }
+
     fn thread_em_pausa(&self, tids: &[i32], stub: u64) -> Option<i32> {
         for tid in tids {
             let Some(r) = regs_completos(*tid) else { continue };
