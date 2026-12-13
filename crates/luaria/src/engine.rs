@@ -1051,6 +1051,10 @@ impl Motor {
         let paradas = &paradas.tids;
         log.push(format!("threads paradas: {}", paradas.len()));
         let mut forcada: Option<(i32, [u64; 27])> = None;
+        // (tid, L) da thread forçada: o corpo do luaD_call clobbers r14/rsi/rdx
+        // antes do nosso interrupt parar a thread, então os regs lidos pós-pausa
+        // mentem. Confiamos nos valores que injetamos.
+        let mut forced_l: Option<(i32, u64)> = None;
         let r = (|| -> Result<(), ErroMotor> {
             // A thread que importa é a que está girando no laço de pausa do
             // stub: é a dona do lua_State da chamada freada. Os slots do stub
@@ -1095,27 +1099,88 @@ impl Motor {
                     .iter()
                     .map(|&t| (t, self.alvo.nome_thread(t).unwrap_or_default()))
                     .collect();
-                for worker_first in [true, false] {
-                    for &(t, ref nome) in &nomes {
-                        let eh_worker = nome.starts_with("RBX Worker");
-                        if worker_first != eh_worker {
-                            continue;
+                // Pontua todos os candidatos e força o de globals mais ligados:
+                // muitos slots Gcache não-zero = worker que já serviu script do
+                // jogo (ambiente com print/workspace). RBX Worker vale mais que
+                // os demais. Empate desempata pelo cache. Forçar o primeiro que
+                // passar dava worker boot-idle cujo print resolve nil (AAA mudo).
+                let mut cands: Vec<(i64, i32, String, u64, [u64; 27])> = Vec::new();
+                for &(t, ref nome) in &nomes {
+                    if nome == "Main" {
+                        continue;
+                    }
+                    let Some(r) = regs_completos(t) else { continue };
+                    let l = r[14];
+                    if l < 0x1000 || l % 8 != 0 {
+                        continue;
+                    }
+                    let g_cand = self.alvo.u64_em(l + 0x18).unwrap_or(0);
+                    if g_cand < 0x1000 {
+                        continue;
+                    }
+                    let cache_n = (0..128u64)
+                        .filter(|i| {
+                            self.alvo
+                                .u64_em(g_cand + 0x328 + i * 8)
+                                .map(|v| v != 0)
+                                .unwrap_or(false)
+                        })
+                        .count() as i64;
+                    if cache_n == 0 {
+                        continue;
+                    }
+                    // L->top (+0x20) e stack base (+0x30) devem ser ponteiros
+                    // válidos no processo. Worker boot-idle tem lixo aqui.
+                    let top_cand = self.alvo.u64_em(l + 0x20).unwrap_or(0);
+                    let stk_cand = self.alvo.u64_em(l + 0x30).unwrap_or(0);
+                    if !(top_cand >= 0x10_0000
+                        && stk_cand >= 0x10_0000
+                        && self.alvo.dentro_do_processo(top_cand)
+                        && self.alvo.dentro_do_processo(stk_cand))
+                    {
+                        log.push(format!(
+                            "  thread {t}: L={l:#x} vivo mas top={top_cand:#x} stk={stk_cand:#x} — boot-idle, skip"
+                        ));
+                        continue;
+                    }
+                    if std::env::var("LUARIA_EVITAR_LOADSAFE").is_ok()
+                        && self.n_loadsafe_frames(&r) > 0
+                    {
+                        continue;
+                    }
+                    let eh_worker = nome.starts_with("RBX Worker");
+                    let score = cache_n * 2 + if eh_worker { 1000 } else { 0 };
+                    cands.push((score, t, nome.clone(), l, r));
+                }
+                cands.sort_by(|a, b| b.0.cmp(&a.0));
+                let mut forcou = false;
+                for &(score, t, ref nome, l, orig) in &cands {
+                    if forcou {
+                        break;
+                    }
+                    let mut nr = orig;
+                        // Frame sintético: o rsp parado aponta para dado morto —
+                        // o `ret` do epílogo de luaD_call saltaria para lixo.
+                        // Plantamos um sentinela no topo da pilha nativa: um
+                        // laço de parque (jmp $) em espaço livre da página do
+                        // stub. O worker roda luaD_call com os args sintéticos e,
+                        // ao voltar, fica girando aqui até o restore de regs.
+                        let park = freio.stub + 0x6F8;
+                        let _ = self.alvo.escrever(park, &[0xEB, 0xFE]);
+                        let mut sp = nr[19];
+                        if sp % 16 != 8 {
+                            sp -= 8; // alinhamento de entrada de função (≡8 mod 16)
                         }
-                        let Some(r) = regs_completos(t) else { continue };
-                        let l = r[14];
-                        if l < 0x1000 {
-                            continue;
+                        sp -= 0x2000; // 8KB: proven sufficient for exec chain; deeper offsets hit guard page
+                        let sp_al = if sp % 16 == 8 { sp } else { sp - 8 };
+                        match self.alvo.escrever(sp_al, &park.to_le_bytes()) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                log.push(format!("sentinel stack falhou: {e}"));
+                                continue;
+                            }
                         }
-                        if nome == "Main" {
-                            continue;
-                        }
-                        if std::env::var("LUARIA_EVITAR_LOADSAFE").is_ok()
-                            && self.n_loadsafe_frames(&r) > 0
-                        {
-                            continue;
-                        }
-                        let orig = r;
-                        let mut nr = r;
+                        nr[19] = sp_al;        // rsp = frame sintético
                         nr[16] = freio.fn_addr; // rip
                         nr[14] = l;            // rdi = L
                         nr[13] = freio.stub + 0x800; // rsi = argv (slot OFF_ARGS)
@@ -1126,15 +1191,49 @@ impl Motor {
                         if crate::remote::continuar(t).is_err() {
                             continue;
                         }
+                        // A thread solta corre sem tracer → GETREGS falha com
+                        // ESRCH. Re-paramos com PTRACE_INTERRUPT assim que ela
+                        // entra no laço de pausa do stub (user-space spin): fica
+                        // anexada, parada e legível para o resto do fluxo.
+                        {
+                            extern "C" {
+                                fn ptrace(req: i32, pid: i32, addr: *mut u8, data: *mut u8) -> i64;
+                                fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+                            }
+                            const PTRACE_INTERRUPT: i32 = 1702;
+                            const WALL: i32 = 0x4000_0000;
+                            // Primeiro deixa ela chegar ao laço de pausa (flag=4);
+                            // só então interrompe — parar antes nunca veria a pausa.
+                            let t_int = std::time::Instant::now();
+                            while !freio.em_pausa(&self.alvo) && t_int.elapsed().as_secs() < 3 {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            let mut stopped = false;
+                            for _ in 0..50 {
+                                let _ = unsafe {
+                                    ptrace(PTRACE_INTERRUPT, t, std::ptr::null_mut(), std::ptr::null_mut())
+                                };
+                                let mut st = 0i32;
+                                let wp = unsafe { waitpid(t, &mut st, WALL) };
+                                if wp == t && (st & 0x7f) != 0 {
+                                    stopped = true;
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            if !stopped {
+                                log.push(format!("thread {t}: interrupt não pegou — segue sem attach"));
+                            }
+                        }
                         forcada = Some((t, orig));
+                        forced_l = Some((t, l));
                         tid_opt = Some(t);
-                        log.push(format!("thread {t} forçada no luaD_call (L={l:#x})"));
+                        forcou = true;
+                        log.push(format!(
+                            "thread {t} ({nome}) forçada score={score} L={l:#x} rsp_sint={sp_al:#x}"
+                        ));
                         break;
                     }
-                    if tid_opt.is_some() {
-                        break;
-                    }
-                }
                 // espera ela chegar ao laço de pausa (flag=4)
                 if tid_opt.is_some() {
                     let t0 = std::time::Instant::now();
@@ -1160,9 +1259,13 @@ impl Motor {
             }
             let regs = regs_completos(tid)
                 .ok_or_else(|| ErroMotor::Io(format!("no registers for thread {tid}")))?;
-            let l = regs[14];
-            let argv = regs[13];
-            let nres = regs[12];
+            // Thread forçada: r14/rsi/rdx já foram clobberados pelo corpo do
+            // luaD_call — usa os valores que injetamos no force.
+            let (l, argv, nres) = if forcada.is_some_and(|(ft, _)| ft == tid) {
+                (forced_l.map(|(_, fl)| fl).unwrap_or(regs[14]), freio.stub + 0x800, 1u64)
+            } else {
+                (regs[14], regs[13], regs[12])
+            };
             if l < 0x1000 {
                 return Err(ErroMotor::Io(format!("invalid lua_State ({l:#x}) in thread {tid}")));
             }
@@ -1399,6 +1502,20 @@ impl Motor {
             self.alvo.escrever(src_addr, chunk).map_err(|e| ErroMotor::Io(e.to_string()))?;
             let (func, assinatura) =
                 self.carregar(&sessao, tid, freio, l, top_antes, nome, src_addr, chunk.len(), trap, log)?;
+            // Pós-carregar: o cache-pass inicializou a deser-cache (arr/msk
+            // eram NULL antes do load). Re-lê e salva as regiões agora válidas
+            // pra que restaurar_dados as devolva ao jogo antes de soltar threads.
+            let arr_post = self.alvo.u64_em(self.alvo.base + 0x744_ec28).unwrap_or(0);
+            let msk_post = self.alvo.u64_em(self.alvo.base + 0x744_ec40).unwrap_or(0);
+            if arr_post != 0 && self.alvo.dentro_do_processo(arr_post) {
+                self.salvaguarda(arr_post, 0x4000);
+            }
+            if msk_post != 0 && self.alvo.dentro_do_processo(msk_post) {
+                self.salvaguarda(msk_post, 0x4000);
+            }
+            log.push(format!(
+                "deser-cache pós-load: arr={arr_post:#x} msk={msk_post:#x}"
+            ));
             // LUARIA_PROBE_UNDUMP=1: harness de RE — para logo depois do carregar
             // (que já despejou o output bruto do undump/cache) e não executa nada.
             if std::env::var("LUARIA_PROBE_UNDUMP").is_ok() {
@@ -1504,6 +1621,9 @@ impl Motor {
         // o grava no output. O hook salva o ponteiro de output (rdx do undump) em
         // base+0x6dac800+16; lemos o Proto dele depois da chamada.
         let globals = self.alvo.base + OFF_GLOBALS_UNDUMP;
+        // O trampoline ESCREVE nesses globals em todo load (output ptr, hook#2,
+        // hook#3). Restaurar valores boot-time por cima dos pós-load conflita
+        // com o próximo load do jogo. Zeroamos e deixamos o trampoline preencher.
         self.alvo.escrever(globals + 16, &0u64.to_le_bytes()).ok();
         // limpa a captura do hook #2 (25232c4): globals+40..0x70 e o objeto
         // desserializador do hook #3 em globals+0x80
@@ -1527,6 +1647,31 @@ impl Motor {
         // células do JOGO: snapshot pra devolver no fim da execução.
         self.salvaguarda(cache_flag, 8);
         self.salvaguarda(cache_obj, 0x70);
+        // deser-cache hash-keyed (XOR): o cache-pass do FN_CARREGAR grava o
+        // nosso Proto nos slots; o próximo load do jogo fareja a MESMA tabela.
+        // Células de controle (begin/end/arr/msk) + as duas regiões de slots.
+        self.salvaguarda(self.alvo.base + 0x744ec10, 0x38);
+        // FN_CARREGAR limpa bit 30 de [G+0x630] em +0x2719f5b (rooting flag).
+        // Sem restaurar, L fica unrooted e o GC varre ele ~5s após release.
+        let g_ptr = self.alvo.u64_em(l + 0x18).unwrap_or(0);
+        if g_ptr >= 0x1000 && self.alvo.dentro_do_processo(g_ptr) {
+            self.salvaguarda(g_ptr + 0x630, 8);
+            log.push(format!("rooting: G={g_ptr:#x} G+0x630 salvo"));
+        } else {
+            log.push(format!("rooting: G ilegível ({g_ptr:#x}) — bit 30 NÃO salvo"));
+        }
+        let arr_dc = self.alvo.u64_em(self.alvo.base + 0x744_ec28).unwrap_or(0);
+        let msk_dc = self.alvo.u64_em(self.alvo.base + 0x744_ec40).unwrap_or(0);
+        log.push(format!(
+            "deser-cache: ctrl={:#x} arr={arr_dc:#x} msk={msk_dc:#x}",
+            self.alvo.base + 0x744ec10
+        ));
+        if arr_dc != 0 && self.alvo.dentro_do_processo(arr_dc) {
+            self.salvaguarda(arr_dc, 0x4000);
+        }
+        if msk_dc != 0 && self.alvo.dentro_do_processo(msk_dc) {
+            self.salvaguarda(msk_dc, 0x4000);
+        }
         if std::env::var("LUARIA_SEM_ZEROCACHE").is_err() {
             self.alvo.escrever(cache_flag, &[0u8]).ok();
             self.alvo.escrever(cache_obj, &[0u8; 0x70]).ok();
@@ -6085,13 +6230,51 @@ impl Motor {
         let r12_snap = if r12_pre > 0x1000 && std::env::var("LUARIA_SNAP_R12").is_ok() {
             match self.alvo.bytes(r12_pre, 0x200) {
                 Ok(b) => {
-                    log.push(format!("r12 ctx snapshot: {} bytes de {r12_pre:#x}", b.len()));
+                    // Os primeiros 0x20 bytes dizem se o contexto já estava morto
+                    // no pause: cursor +0x20 precisa ser ponteiro de heap plausível.
+                    let head: String = b[..0x20.min(b.len())]
+                        .iter()
+                        .map(|x| format!("{x:02x}"))
+                        .collect();
+                    let cur = if b.len() >= 0x28 {
+                        u64::from_le_bytes(b[0x20..0x28].try_into().unwrap())
+                    } else {
+                        0
+                    };
+                    log.push(format!(
+                        "r12 ctx snapshot: {} bytes de {r12_pre:#x} head={head} cursor+0x20={cur:#x}",
+                        b.len()
+                    ));
                     Some(b)
                 }
                 Err(e) => {
                     log.push(format!("r12 ctx snapshot FALHOU: {e}"));
                     None
                 }
+            }
+        } else {
+            None
+        };
+        // Congelamento do GC na janela do empréstimo (receita Hydrogen): o
+        // sign-gate do orçamento de categoria é saturado tornando totalbytes
+        // profundamente negativo e cravando G+0x08=-1 (estado GC-idle observado
+        // ao vivo). Sem ciclo de coleta no meio do carregar, o contexto de carga
+        // do worker mid-loadsafe nunca é deslinkado — H1 morre na raiz.
+        let gc_congelado = if std::env::var("LUARIA_CONGELA_GC").is_ok() {
+            let g_frz = self.alvo.u64_em(l + 0x18).unwrap_or(0);
+            if g_frz > 0x1000 {
+                let s08 = self.alvo.u64_em(g_frz + 0x08).unwrap_or(0);
+                let s10 = self.alvo.u64_em(g_frz + 0x10).unwrap_or(0);
+                let _ = self.alvo.escrever(g_frz + 0x08, &u64::MAX.to_le_bytes());
+                let novo10 = s10.wrapping_add(0xffff_ffff_8000_0000);
+                let _ = self.alvo.escrever(g_frz + 0x10, &novo10.to_le_bytes());
+                log.push(format!(
+                    "GC congelado: G={g_frz:#x} G+0x08 {s08:#x}->-1 G+0x10 {s10:#x}->{novo10:#x}"
+                ));
+                Some((g_frz, s08, s10))
+            } else {
+                log.push("GC congelar: G ilegível".into());
+                None
             }
         } else {
             None
@@ -6475,6 +6658,17 @@ impl Motor {
                     "frame restored: ci {ci_depois:#x} -> {ci_antes:#x}; base {base_depois:#x} -> {base_nova:#x}"
                 ));
             }
+        }
+        // Freeze permanente: NÃO restaura G+0x10 (totalbytes fica profundamente
+        // negativo — o trigger de coleta nunca dispara de novo). Só restaura
+        // G+0x08 (flag de ciclo em andamento). Memória vaza alguns MB por exec;
+        // irrelevante pra uma sessão de jogo.
+        if let Some((g_frz, s08, s10)) = gc_congelado {
+            let _ = self.alvo.escrever(g_frz + 0x08, &s08.to_le_bytes());
+            let novo10 = s10.wrapping_add(0xffff_ffff_8000_0000);
+            log.push(format!(
+                "GC freeze permanente: G+0x08->{s08:#x} G+0x10 fica {novo10:#x} (não restaurado)"
+            ));
         }
         // Restaura o lua_State INTEIRO: [L+0x10]/[L+0x18] contêm a cadeia de
         // CallInfo e o G; sem eles o worker retoma com ponteiros corrompidos

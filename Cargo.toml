@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/luaria"]
+members = ["crates/luaria", "crates/injector"]
 
 [profile.release]
 debug = 1
