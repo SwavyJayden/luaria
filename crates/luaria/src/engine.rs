@@ -1351,6 +1351,7 @@ impl Motor {
                 }
                 log.push(format!("  G+0x398 key={tab:#x} cache_naozero={n_cache}"));
                 // Varre TODAS as threads paradas: qual G tem table6 != 0?
+                let mut gs_todos: Vec<u64> = Vec::new();
                 for &t in paradas {
                     let Some(r) = regs_completos(t) else { continue };
                     let lt = r[14];
@@ -1369,6 +1370,41 @@ impl Motor {
                     log.push(format!(
                         "  thread {t} ({nome}) L={lt:#x} G={gt:#x} table6={t6:#x} cache={nmc}"
                     ));
+                    // Só congela workers de verdade. Medido 2026-12-13: o
+                    // filtro fraco (cache>0) aceitou um G apontando para CÓDIGO
+                    // (G+0x08 = bytes de instrução) -> o -1 corrompeu memória
+                    // viva e o jogo congelou/caiu. Agora exige: nome RBX Worker
+                    // + table6 válido (0 ou ponteiro do processo) + cache>0.
+                    let t6_ok = t6 == 0 || self.alvo.dentro_do_processo(t6);
+                    if nmc > 0
+                        && t6_ok
+                        && nome.starts_with("RBX Worker")
+                        && !gs_todos.contains(&gt)
+                    {
+                        gs_todos.push(gt);
+                    }
+                }
+                // Freeze de GC para TODOS os workers reais (LUARIA_CONGELA_TODOS):
+                // o G congelado até 2026-12-13 era só o do worker forçado; os
+                // crash records mostram que quem morre em +0x360a016 é OUTRO
+                // worker (Worker C), cujo G nunca era congelado.
+                if std::env::var("LUARIA_CONGELA_TODOS").is_ok() {
+                    for g in gs_todos.iter() {
+                        let s08 = self.alvo.u64_em(*g + 0x08).unwrap_or(0);
+                        if s08 == u64::MAX {
+                            // já congelado (freeze do worker forçado rodou antes):
+                            // não subtrair G+0x10 de novo.
+                            continue;
+                        }
+                        let s10 = self.alvo.u64_em(*g + 0x10).unwrap_or(0);
+                        let _ = self.alvo.escrever(*g + 0x08, &u64::MAX.to_le_bytes());
+                        let novo10 = s10.wrapping_add(0xffff_ffff_8000_0000);
+                        let _ = self.alvo.escrever(*g + 0x10, &novo10.to_le_bytes());
+                        log.push(format!(
+                            "GC freeze por-worker: G={g:#x} G+0x08 {s08:#x}->-1 G+0x10 {s10:#x}->{novo10:#x}"
+                        ));
+                    }
+                    log.push(format!("GC freeze por-worker: {} G", gs_todos.len()));
                 }
                 // A chave da busca é a string em [G+0x398]; a tabela do global
                 // tag-6 é [G+0x328+6*8] = [G+0x348]. Dumpa os dois.
