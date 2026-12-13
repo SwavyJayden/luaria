@@ -4203,10 +4203,17 @@ impl Motor {
         cauda[16..24].copy_from_slice(&pfake.to_le_bytes());
         self.alvo.escrever(cl_u + 8, &cauda).ok();
         // pfake: header de proto-resumo
+        // O RETURN final do main salta pra rax=pfake-0x50 e EXECUTA aqui.
+        // Antes gravava {cl_u, tag8} (dados) -> VM executava bytes do ponteiro
+        // -> gpf em base+0xe0b3f0. Agora: stub C-shape real `mov eax,-1; ret`.
+        // O RETURN tailcalla aqui, retorna -1, js 360068a -> saída limpa do
+        // loop de execução. byte[0xc]==8 preserva o check do tryfuncTM.
         self.alvo.escrever(pfake - 0x50, &{
             let mut b = [0u8; 16];
-            b[0..8].copy_from_slice(&cl_u.to_le_bytes());
-            b[8..16].copy_from_slice(&(8u64 << 32 | 8).to_le_bytes());
+            b[0] = 0xb8; b[1] = 0xff; b[2] = 0xff; b[3] = 0xff; b[4] = 0xff; // mov eax,-1
+            b[5] = 0xc3; // ret
+            b[6] = 0x90; b[7] = 0x90; b[8] = 0x90; b[9] = 0x90; b[10] = 0x90; b[11] = 0x90; // nop pad
+            b[12] = 0x08; b[13] = 0; b[14] = 0; b[15] = 0; // [rax+0xc]==8 (tryfuncTM)
             b
         }.as_slice()).ok();
         self.alvo.escrever(pfake + 5, &[pr_main.maxstack]).ok();
