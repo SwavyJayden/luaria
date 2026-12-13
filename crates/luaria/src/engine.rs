@@ -3878,9 +3878,26 @@ impl Motor {
                         }
                         let v = self.alvo.u64_em(e).unwrap_or(0);
                         let vt = self.alvo.u32_em(e + 0xc).unwrap_or(0);
-                        if v != 0 && vt == 8 && self.alvo.dentro_do_processo(v) {
+                        // fn precisa ter corpo/proto em [v+0x18] não-zero: um
+                        // closure malformado ([v+0x18]==0) faz stdCALL saltar
+                        // pra NULL e o corpo de print ler campo lixo -> fault.
+                        let v_body = self.alvo.u64_em(v + 0x18).unwrap_or(0);
+                        if v != 0 && vt == 8 && self.alvo.dentro_do_processo(v) && v_body != 0 {
                             resolved.insert(nm.clone(), (cand, v));
                             log.push(format!("runtime: global {nm:?} -> str={cand:#x} fn={v:#x}"));
+                            // Estrutura da closure print: header, corpo C ([v+0x18]),
+                            // campo +0x28 (lido pelo corpo de print -> lixo = fault).
+                            let hdr = self.alvo.bytes(v, 0x40).unwrap_or_default();
+                            let body = self.alvo.u64_em(v + 0x18).unwrap_or(0);
+                            let f28 = self.alvo.u64_em(v + 0x28).unwrap_or(0);
+                            log.push(format!(
+                                "  print fn hdr[0..0x40]={} body([v+0x18])={body:#x} [v+0x28]={f28:#x}",
+                                hex(&hdr)
+                            ));
+                            if body != 0 && self.alvo.dentro_do_processo(body) {
+                                let bc = self.alvo.bytes(body, 32).unwrap_or_default();
+                                log.push(format!("  print body[0..32]={}", hex(&bc)));
+                            }
                             break 'ach;
                         }
                     }
