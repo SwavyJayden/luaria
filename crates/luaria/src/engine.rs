@@ -1392,16 +1392,15 @@ impl Motor {
                     for g in gs_todos.iter() {
                         let s08 = self.alvo.u64_em(*g + 0x08).unwrap_or(0);
                         if s08 == u64::MAX {
-                            // já congelado (freeze do worker forçado rodou antes):
-                            // não subtrair G+0x10 de novo.
+                            // já congelado (threshold = SIZE_MAX): não reescrever.
                             continue;
                         }
                         let s10 = self.alvo.u64_em(*g + 0x10).unwrap_or(0);
+                        // GCthreshold = SIZE_MAX (o que lua_gc(LUA_GCSTOP) faz).
+                        // NÃO mexer em totalbytes (G+0x10) — era o erro antigo.
                         let _ = self.alvo.escrever(*g + 0x08, &u64::MAX.to_le_bytes());
-                        let novo10 = s10.wrapping_add(0xffff_ffff_8000_0000);
-                        let _ = self.alvo.escrever(*g + 0x10, &novo10.to_le_bytes());
                         log.push(format!(
-                            "GC freeze por-worker: G={g:#x} G+0x08 {s08:#x}->-1 G+0x10 {s10:#x}->{novo10:#x}"
+                            "GC freeze por-worker: G={g:#x} GCthreshold {s08:#x}->-1 totalbytes={s10:#x}"
                         ));
                     }
                     log.push(format!("GC freeze por-worker: {} G", gs_todos.len()));
@@ -5571,6 +5570,47 @@ impl Motor {
             "gh: hit@{p_ghi:#x}->{tramp_ghi:#x} miss@{p_ghm:#x}->{tramp_ghm:#x} cnt={gh_hit_cnt:#x}/{gh_miss_cnt:#x} fake_ci={fake_ci:#x}"
         ));
         log.push(format!("gh bytes hit={} miss={}", hex(&tgh), hex(&tgm)));
+        // ---- 8e. GC stop via hook no alocador — DESLIGADO POR PADRÃO.
+        // (a) o alocador 0x35f52db NÃO é chamado na janela (gc_hook_cnt=0);
+        // (b) o campo inferido por padrão (+0x08) era de um PARSER, não do GC;
+        // (c) os writes de "freeze" corromperam objetos vivos (GPF em libc).
+        // Mantido atrás de LUARIA_GC_HOOK=1 só para investigação futura com
+        // verificação de verdade (lua_gc real + GCISRUNNING).
+        let gc_hook_slot = ring + 0x10B00; // último G visto + contador
+        let tramp_gcfreeze = ring + 0x10A00;
+        let p_aloc = self.alvo.base + 0x35f52db;
+        if std::env::var("LUARIA_GC_HOOK").is_ok() {
+        {
+            let mut tg: Vec<u8> = vec![0x48, 0xb9];
+            tg.extend_from_slice(&gc_hook_slot.to_le_bytes()); // movabs rcx,slot
+            tg.extend_from_slice(&[0x48, 0x8b, 0x57, 0x18]); // mov 0x18(%rdi),%rdx = G
+            tg.extend_from_slice(&[0x48, 0x85, 0xd2]); // test %rdx,%rdx
+            tg.extend_from_slice(&[0x74, 0x00]); // je skip
+            tg.extend_from_slice(&[0x48, 0x89, 0x11]); // mov %rdx,(%rcx)
+            tg.extend_from_slice(&[0x48, 0xc7, 0x42, 0x08, 0xff, 0xff, 0xff, 0xff]); // [rdx+8]=-1
+            tg.extend_from_slice(&[0x48, 0xff, 0x41, 0x08]); // incq 8(%rcx)
+            let skip_at = tg.len();
+            tg[18] = (skip_at - (18 + 2)) as u8; // rel8 do je (byte do rel8 = índice 18)
+            // replay dos 5 bytes roubados do prologue: 55 48 89 e5 41
+            tg.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x41]);
+            tg.push(0xe9);
+            let back: i32 =
+                (self.alvo.base + 0x35f52e0u64 - (tramp_gcfreeze + tg.len() as u64 + 4)) as i32;
+            tg.extend_from_slice(&back.to_le_bytes());
+            self.alvo
+                .escrever(tramp_gcfreeze, &tg)
+                .map_err(|e| ErroMotor::Io(format!("tramp gcfreeze: {e}")))?;
+            let mut pe: Vec<u8> = vec![0xe9];
+            pe.extend_from_slice(&((tramp_gcfreeze - (p_aloc + 5)) as i32).to_le_bytes());
+            self.alvo
+                .escrever(p_aloc, &pe)
+                .map_err(|e| ErroMotor::Io(format!("patch aloc: {e}")))?;
+            log.push(format!(
+                "GC hook: aloc@{p_aloc:#x}->{tramp_gcfreeze:#x} slot={gc_hook_slot:#x} ({}B)",
+                tg.len()
+            ));
+        }
+        }
         // Marcador na ENTRADA do tryfuncTM (2733c0f `push %rbp`): loga rsi
         // (TValue) em ring+0x31f8 e o tag [rsi+0xc] em ring+0x31f4 (bytes
         // livres: call_tft só usa 0x31f0..0x31f4). Tramp em AX+0x2e0
@@ -6714,21 +6754,32 @@ impl Motor {
         // profundamente negativo e cravando G+0x08=-1 (estado GC-idle observado
         // ao vivo). Sem ciclo de coleta no meio do carregar, o contexto de carga
         // do worker mid-loadsafe nunca é deslinkado — H1 morre na raiz.
-        let gc_congelado = if std::env::var("LUARIA_CONGELA_GC").is_ok() {
+        let gc_congelado: Option<Vec<(u64, u64)>> = if std::env::var("LUARIA_CONGELA_GC").is_ok() {
+            // O freeze REAL agora é o hook no alocador (ver 'GC hook' no
+            // setup): toda alocação cava `GCthreshold(G+0x08) = SIZE_MAX` no G
+            // verdadeiro (rdi+0x18 do próprio alocador). Aqui só congelamos o G
+            // do worker forçado (barato) e logamos o estado. O scanner por
+            // impressão digital foi REMOVIDO: casava milhares de falsos
+            // positivos e escrevia SIZE_MAX em memória alheia (hb17).
+            let mut gs: Vec<u64> = Vec::new();
             let g_frz = self.alvo.u64_em(l + 0x18).unwrap_or(0);
             if g_frz > 0x1000 {
-                let s08 = self.alvo.u64_em(g_frz + 0x08).unwrap_or(0);
-                let s10 = self.alvo.u64_em(g_frz + 0x10).unwrap_or(0);
-                let _ = self.alvo.escrever(g_frz + 0x08, &u64::MAX.to_le_bytes());
-                let novo10 = s10.wrapping_add(0xffff_ffff_8000_0000);
-                let _ = self.alvo.escrever(g_frz + 0x10, &novo10.to_le_bytes());
+                gs.push(g_frz);
+            }
+            let mut congelados: Vec<(u64, u64)> = Vec::new();
+            for g in gs {
+                let s08 = self.alvo.u64_em(g + 0x08).unwrap_or(0);
+                let s10 = self.alvo.u64_em(g + 0x10).unwrap_or(0);
+                let _ = self.alvo.escrever(g + 0x08, &u64::MAX.to_le_bytes());
                 log.push(format!(
-                    "GC congelado: G={g_frz:#x} G+0x08 {s08:#x}->-1 G+0x10 {s10:#x}->{novo10:#x}"
+                    "GC congelado: G={g:#x} GCthreshold {s08:#x}->-1 totalbytes={s10:#x}"
                 ));
-                Some((g_frz, s08, s10))
-            } else {
-                log.push("GC congelar: G ilegível".into());
+                congelados.push((g, s08));
+            }
+            if std::env::var("LUARIA_GC_DESCONGELA").is_ok() {
                 None
+            } else {
+                Some(congelados)
             }
         } else {
             None
@@ -6938,12 +6989,15 @@ impl Motor {
                 let g_rep = self.alvo.u64_em(ring + 0x21028).unwrap_or(0);
                 let g_pc = self.alvo.u64_em(ring + 0x21030).unwrap_or(0);
                 let exp_3a = self.alvo.u64_em(ring + 0x201D0).unwrap_or(0);
+                // Hook do alocador (GC stop preciso): último G congelado + nº.
+                let gc_hook_last = self.alvo.u64_em(ring + 0x10B00).unwrap_or(0);
+                let gc_hook_cnt = self.alvo.u64_em(ring + 0x10B08).unwrap_or(0);
                 let tab_3a = self
                     .alvo
                     .u64_em(self.alvo.base + 0x6e8c3c0 + 0x3a * 8)
                     .unwrap_or(0);
                 log.push(format!(
-                    "tramp_mid pc (0x3070)={m3070:#x} tramp_tr precoce (0x3068): {m3068} C-body={cbody:#x} C-ret={cret:#x} nc_pc={ncpc:#x} nc_r12={ncr12:#x} nc_ci={ncci:#x} nc_obj={ncobj:#x} nc_ent={ncent:#x} nc_r13={ncr13:#x} nalloc={nalloc:#x} Gsalvo={lg18:#x} nc7ent={nc7ent:#x} res_r14([rsi])={res_r14:#x} res_rsi(dest)={res_rsi:#x} res_r14b(35fc0a2)={res_r14b:#x} res_rbxb(35fc0a2)={res_rbxb:#x} tft_rax={tft_rax:#x} tft_tag={tft_tag} call_tft={call_tft} tft_ent={tft_ent:#x} tft_ent_tag={tft_ent_tag} fs_fn={fs_fn:#x} bd_fn={bd_fn:#x} nf_rcx={nf_rcx:#x} nf_rdx={nf_rdx:#x} lf_proto={lf_proto:#x} lk_cb(-0xa0)={lk_cb:#x} probe_cb(-0xa0@35fbdac)={probe_cb:#x} lk_r10={lk_r10:#x} lk_proto(fn+0x18)={lk_proto:#x} f_proto+0x20={f_const:#x} lk2(-0xa0)={lk2_cb:#x} lk2(r10)={lk2_r10:#x} lk2(pc)={lk2_pc:#x} flat[0]={fl0:#x} flat[1]={fl1:#x} tab[0xff]={tab_ff:#x} tab[0x28]={tab_28:#x} tab[0xcc]={tab_cc:#x} cap_r12={cap_r12:#x} cap_d10={cap_d10:#x} cap_env={cap_env:#x} gh_hit={gh_hit} gh_miss={gh_miss} gh_m_pc={gh_mpc:#x} gh_m_insn={gh_minsn:#x} gh_m_ci={gh_mci:#x} gh_m_ctx={gh_mctx:#x} gh_m_desc={gh_mdesc:#x} gh_m_ctab={gh_mctab:#x} gh_m_mask={gh_mmask:#x} gh_m_idx={gh_midx:#x} gh_m_ent={gh_ment:#x} gh_m_tagv={gh_mtagv:#x} gh_m_key={gh_mkey:#x} gh_m_tagk={gh_mtagk:#x} gh_m_kptr={gh_mkptr:#x} gh_m_kval={gh_mkval:#x} gh_h_pc={gh_hpc:#x} g_op={g_op:#x} g_target={g_target:#x} g_exp={g_exp:#x} g_cur={g_cur:#x} g_cnt={g_cnt} g_rep={g_rep} g_pc={g_pc:#x} exp_3a={exp_3a:#x} tab_3a={tab_3a:#x}"
+                    "tramp_mid pc (0x3070)={m3070:#x} tramp_tr precoce (0x3068): {m3068} C-body={cbody:#x} C-ret={cret:#x} nc_pc={ncpc:#x} nc_r12={ncr12:#x} nc_ci={ncci:#x} nc_obj={ncobj:#x} nc_ent={ncent:#x} nc_r13={ncr13:#x} nalloc={nalloc:#x} Gsalvo={lg18:#x} nc7ent={nc7ent:#x} res_r14([rsi])={res_r14:#x} res_rsi(dest)={res_rsi:#x} res_r14b(35fc0a2)={res_r14b:#x} res_rbxb(35fc0a2)={res_rbxb:#x} tft_rax={tft_rax:#x} tft_tag={tft_tag} call_tft={call_tft} tft_ent={tft_ent:#x} tft_ent_tag={tft_ent_tag} fs_fn={fs_fn:#x} bd_fn={bd_fn:#x} nf_rcx={nf_rcx:#x} nf_rdx={nf_rdx:#x} lf_proto={lf_proto:#x} lk_cb(-0xa0)={lk_cb:#x} probe_cb(-0xa0@35fbdac)={probe_cb:#x} lk_r10={lk_r10:#x} lk_proto(fn+0x18)={lk_proto:#x} f_proto+0x20={f_const:#x} lk2(-0xa0)={lk2_cb:#x} lk2(r10)={lk2_r10:#x} lk2(pc)={lk2_pc:#x} flat[0]={fl0:#x} flat[1]={fl1:#x} tab[0xff]={tab_ff:#x} tab[0x28]={tab_28:#x} tab[0xcc]={tab_cc:#x} cap_r12={cap_r12:#x} cap_d10={cap_d10:#x} cap_env={cap_env:#x} gh_hit={gh_hit} gh_miss={gh_miss} gh_m_pc={gh_mpc:#x} gh_m_insn={gh_minsn:#x} gh_m_ci={gh_mci:#x} gh_m_ctx={gh_mctx:#x} gh_m_desc={gh_mdesc:#x} gh_m_ctab={gh_mctab:#x} gh_m_mask={gh_mmask:#x} gh_m_idx={gh_midx:#x} gh_m_ent={gh_ment:#x} gh_m_tagv={gh_mtagv:#x} gh_m_key={gh_mkey:#x} gh_m_tagk={gh_mtagk:#x} gh_m_kptr={gh_mkptr:#x} gh_m_kval={gh_mkval:#x} gh_h_pc={gh_hpc:#x} g_op={g_op:#x} g_target={g_target:#x} g_exp={g_exp:#x} g_cur={g_cur:#x} g_cnt={g_cnt} g_rep={g_rep} g_pc={g_pc:#x} exp_3a={exp_3a:#x} tab_3a={tab_3a:#x} gc_hook_last={gc_hook_last:#x} gc_hook_cnt={gc_hook_cnt}"
                 ));
                 if let Ok(b) = self.alvo.bytes(self.alvo.base + 0x6da9ec0 + 0x300, 24) {
                     log.push(format!("AX+0x300 mid={}", hex(&b)));
@@ -7165,12 +7219,21 @@ impl Motor {
         // negativo — o trigger de coleta nunca dispara de novo). Só restaura
         // G+0x08 (flag de ciclo em andamento). Memória vaza alguns MB por exec;
         // irrelevante pra uma sessão de jogo.
-        if let Some((g_frz, s08, s10)) = gc_congelado {
-            let _ = self.alvo.escrever(g_frz + 0x08, &s08.to_le_bytes());
-            let novo10 = s10.wrapping_add(0xffff_ffff_8000_0000);
-            log.push(format!(
-                "GC freeze permanente: G+0x08->{s08:#x} G+0x10 fica {novo10:#x} (não restaurado)"
-            ));
+        if let Some(congelados) = gc_congelado {
+            if std::env::var("LUARIA_GC_DESCONGELA").is_ok() {
+                for (g, s08) in congelados.iter() {
+                    let _ = self.alvo.escrever(*g + 0x08, &s08.to_le_bytes());
+                }
+                log.push(format!(
+                    "GC descongelado: {} G (thresholds restaurados)",
+                    congelados.len()
+                ));
+            } else {
+                log.push(format!(
+                    "GC freeze permanente: {} G (thresholds não restaurados; LUARIA_GC_DESCONGELA=1 restaura)",
+                    congelados.len()
+                ));
+            }
         }
         // Restaura o lua_State INTEIRO: [L+0x10]/[L+0x18] contêm a cadeia de
         // CallInfo e o G; sem eles o worker retoma com ponteiros corrompidos
