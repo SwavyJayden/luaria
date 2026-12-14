@@ -39,6 +39,7 @@ fn main() {
         "callers" => cmd_callers(&args[1..]),
         "hook-undump" => cmd_hook_undump(&args[1..]),
         "undump-probe" => cmd_undump_probe(&args[1..]),
+        "thread-probe" => cmd_thread_probe(&args[1..]),
         "state" => cmd_state(&args[1..]),
         _ => {
             uso();
@@ -1346,6 +1347,256 @@ fn achar_lua_state(alvo: &luaria::process::Alvo, tid: i32) -> Result<u64, String
     Err("no plausible lua_State in thread registers".into())
 }
 
+// ============================================================================
+// thread-probe: prova de conceito do caminho "thread PRÓPRIA" como veículo das
+// chamadas remotas, em vez de estacionar um worker do jogo (o frame suspenso
+// desse worker é a vítima do GC = H1). Cria uma thread no processo alvo com o
+// shellcode de clone validado (keystone), deixa-a estacionada e dirige essa
+// thread pelo MESMO mecanismo `Sessao::chamar` que hoje usa o worker emprestado.
+//
+// Shellcode A' = SHELLCODE_A do keystone + caminho do pai que devolve o tid da
+// criança num slot e retorna (em vez de girar para sempre), para poder rodar via
+// `chamar` (que precisa do int3 de retorno).
+//   [rdi]    = SpawnConfig { child_stack(top), child_fn, child_arg, &tid_slot }
+// REX/ModRM à mão; os testes + objdump guardam os bytes (já pegamos 3 bugs de
+// encoding: JE≠JLE, xor r10d real, r8/tls zerado).
+const SHELLCODE_CLONE: [u8; 67] = [
+    0x48, 0x8B, 0x1F, // mov rbx,[rdi]         ; child_stack top
+    0x48, 0x8B, 0x6F, 0x08, // mov rbp,[rdi+8]  ; child_fn
+    0x4C, 0x8B, 0x67, 0x10, // mov r12,[rdi+16] ; child_arg
+    0x48, 0x83, 0xEB, 0x10, // sub rbx,16
+    0x48, 0x89, 0x2B, // mov [rbx],rbp
+    0x4C, 0x89, 0x63, 0x08, // mov [rbx+8],r12
+    0xB8, 0x38, 0x00, 0x00, 0x00, // mov eax,56  ; SYS_clone
+    0xBF, 0x00, 0x0D, 0x01, 0x00, // mov edi,0x10D00 (VM|FILES|SIGHAND|THREAD)
+    0x48, 0x89, 0xDE, // mov rsi,rbx
+    0x31, 0xD2, // xor edx,edx            ; parent_tidptr=0
+    0x45, 0x31, 0xD2, // xor r10d,r10d      ; child_tidptr=0 (REX.R+B -> r10d,r10d)
+    0x45, 0x31, 0xC0, // xor r8d,r8d         ; tls=0
+    0x0F, 0x05, // syscall
+    0x48, 0x85, 0xC0, // test rax,rax
+    0x74, 0x0B, // je +11 -> child (offset 61). JE (não JLE): clone falho é negativo
+    0x4C, 0x8B, 0x6F, 0x18, // parent: mov r13,[rdi+24] ; &tid_slot
+    0x49, 0x89, 0x45, 0x00, // mov [r13],rax          ; store child tid
+    0x31, 0xC0, // xor eax,eax
+    0xC3, // ret (chamar volta pelo int3)
+    0x31, 0xED, // child: xor ebp,ebp
+    0x58, // pop rax
+    0x5F, // pop rdi
+    0xFF, 0xE0, // jmp rax
+];
+const SHELLCODE_EXEC: [u8; 35] = [
+    0x48, 0x89, 0xFB, // mov rbx,rdi
+    0x48, 0x8B, 0x03, // mov rax,[rbx]
+    0x48, 0x8B, 0x7B, 0x08, // mov rdi,[rbx+8]
+    0x48, 0x8B, 0x73, 0x10, // mov rsi,[rbx+16]
+    0x48, 0x8B, 0x53, 0x18, // mov rdx,[rbx+24]
+    0x48, 0x8B, 0x4B, 0x20, // mov rcx,[rbx+32]
+    0x4C, 0x8B, 0x43, 0x28, // mov r8,[rbx+40]
+    0x4C, 0x8B, 0x63, 0x30, // mov r12,[rbx+48]
+    0xFF, 0xD0, // call rax
+    0x41, 0xFF, 0xE4, // jmp r12
+];
+
+fn tp_regs(tid: i32) -> Option<[u64; 27]> {
+    #[repr(C)]
+    struct R {
+        v: [u64; 27],
+    }
+    extern "C" {
+        fn ptrace(req: i32, pid: i32, addr: *mut u8, data: *mut u8) -> i64;
+    }
+    let mut r = R { v: [0; 27] };
+    (unsafe { ptrace(12, tid, std::ptr::null_mut(), &mut r as *mut R as *mut u8) } == 0)
+        .then_some(r.v)
+}
+
+fn cmd_thread_probe(args: &[String]) {
+    // erro() sai sem rodar Drops: por isso o corpo vive em thread_probe(), que
+    // devolve Result e deixa as guardas (Paradas/Sessao) soltarem em TODOS os
+    // caminhos antes de reportar — senão, num erro depois de um `chamar`, a
+    // thread emprestada fica com rip no trap (executa zero) e os workers ficam
+    // anexados (cliente congelado).
+    if let Err(e) = thread_probe(args) {
+        erro(&e);
+    }
+}
+
+fn thread_probe(args: &[String]) -> Result<(), String> {
+    let pid: i32 = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--pid="))
+        .and_then(|v| v.parse().ok())
+        .or_else(luaria::process::achar_pid)
+        .ok_or_else(|| "usage: luaria-cli thread-probe [--pid=N]".to_string())?;
+    let alvo = luaria::process::Alvo::novo(pid).map_err(|e| format!("pid {pid}: {e}"))?;
+    let elf = luaria::Elf::open(&alvo.caminho).map_err(|e| format!("elf: {e}"))?;
+
+    let paradas = alvo.parar_com_guarda();
+    println!("[tp] stopped threads: {}", paradas.tids.len());
+    if paradas.tids.is_empty() {
+        return Err("no threads stopped".into());
+    }
+
+    // Conta frames de loadsafe na pilha nativa: o veículo ideal não está com uma
+    // carga de script em voo (é esse frame suspenso que o GC come durante o churn).
+    let ls_lo = alvo.base + 0x3608610;
+    let ls_hi = alvo.base + 0x360a095;
+    let n_ls = |tid: i32| -> Option<usize> {
+        let r = tp_regs(tid)?;
+        let (rbp, rsp) = (r[4], r[19]);
+        if !(rsp > 0x1_0000 && rbp > 0x1000 && rsp < rbp + 0x10_0000) {
+            return Some(0);
+        }
+        let ini = rsp - 0x10000;
+        let fim = (rbp + 0x200).min(ini + 0x20000);
+        let b = alvo.bytes(ini, (fim - ini) as usize).ok()?;
+        Some(
+            b.chunks_exact(8)
+                .filter(|w| {
+                    let q = u64::from_le_bytes((*w).try_into().unwrap());
+                    q >= ls_lo && q < ls_hi
+                })
+                .count(),
+        )
+    };
+    let mut cands: Vec<(usize, i32, String)> = Vec::new();
+    for &t in &paradas.tids {
+        let nome = alvo.nome_thread(t).unwrap_or_default();
+        if nome == "Main" || nome.contains("mocktail") {
+            continue; // Main = render; mocktail já é ptraced pelo injetor
+        }
+        if let Some(n) = n_ls(t) {
+            cands.push((n, t, nome));
+        }
+    }
+    cands.sort_by_key(|c| c.0);
+    let (nls, tid, nome) = cands
+        .first()
+        .cloned()
+        .ok_or_else(|| "no usable borrowed thread".to_string())?;
+    println!("[tp] borrowed: tid={tid} ({nome}) loadsafe_frames={nls}");
+
+    let sessao =
+        luaria::remote::Sessao::ja_parada(tid).map_err(|e| format!("sessao {tid}: {e}"))?;
+
+    let trap_pg = alvo
+        .pagina_livre_contigua(1)
+        .or_else(|| alvo.pagina_livre())
+        .unwrap_or(alvo.exec.0);
+    let trap = luaria::remote::preparar_trap(&alvo, trap_pg).map_err(|e| format!("trap: {e}"))?;
+    let mmap_off = luaria::plt::Imports::load(&elf)
+        .stub("mmap")
+        .ok_or_else(|| "no mmap import".to_string())?;
+
+    let stack_sz: u64 = 0x40000;
+    let stack = sessao
+        .chamar(
+            &alvo,
+            alvo.base + mmap_off as u64,
+            [0, stack_sz, 3, 0x22, u64::MAX, 0],
+            trap,
+            0,
+        )
+        .map_err(|e| format!("mmap stack: {e}"))?;
+    if stack == 0 || stack >= 0x8000_0000_0000 {
+        return Err(format!("bad stack mmap {stack:#x}"));
+    }
+    // RWX: o shellcode/parque/stub são EXECUTADOS a partir daqui. Com prot=3 o
+    // primeiro fetch dá NX-SIGSEGV — que o chamar engole e devolve rax=0, dando
+    // um "clone failed" silencioso e enganoso.
+    let region = sessao
+        .chamar(
+            &alvo,
+            alvo.base + mmap_off as u64,
+            [0, 0x4000, 7, 0x22, u64::MAX, 0],
+            trap,
+            0,
+        )
+        .map_err(|e| format!("mmap region: {e}"))?;
+    if region == 0 || region >= 0x8000_0000_0000 {
+        return Err(format!("bad region mmap {region:#x}"));
+    }
+    println!("[tp] stack={stack:#x} region={region:#x}");
+
+    let cfg = region + 0x100;
+    let execargs = region + 0x280;
+    let park = region + 0x300;
+    let stub = region + 0x340;
+    let tid_slot = region + 0x3C0;
+    let child_top = stack + stack_sz; // alinhado
+
+    alvo.escrever(region, &SHELLCODE_CLONE)
+        .map_err(|e| e.to_string())?;
+    alvo.escrever(region + 0x200, &SHELLCODE_EXEC)
+        .map_err(|e| e.to_string())?;
+    alvo.escrever(park, &[0xEB, 0xFE]).ok(); // jmp $
+    alvo.escrever(stub, &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]).ok(); // mov eax,0x2a; ret
+    alvo.escrever(tid_slot, &0u64.to_le_bytes()).ok();
+    let mut ea = [0u8; 56];
+    ea[0..8].copy_from_slice(&stub.to_le_bytes()); // target_fn
+    ea[48..56].copy_from_slice(&park.to_le_bytes()); // park_addr
+    alvo.escrever(execargs, &ea).map_err(|e| e.to_string())?;
+    let mut sc = [0u8; 32];
+    sc[0..8].copy_from_slice(&child_top.to_le_bytes());
+    sc[8..16].copy_from_slice(&(region + 0x200).to_le_bytes()); // shellcode B
+    sc[16..24].copy_from_slice(&execargs.to_le_bytes());
+    sc[24..32].copy_from_slice(&tid_slot.to_le_bytes());
+    alvo.escrever(cfg, &sc).map_err(|e| e.to_string())?;
+
+    let r = sessao
+        .chamar(&alvo, region, [cfg, 0, 0, 0, 0, 0], trap, 0)
+        .map_err(|e| format!("clone shellcode: {e}"))?;
+    println!("[tp] clone call ret={r:#x}");
+    std::thread::sleep(Duration::from_millis(50));
+    let slot_raw = alvo.u64_em(tid_slot).unwrap_or(0);
+    println!("[tp] tid_slot raw={slot_raw:#x}");
+    if slot_raw > i32::MAX as u64 {
+        return Err(format!("clone failed (rax={slot_raw:#x} = -errno)"));
+    }
+    let child = slot_raw as i32;
+    println!("[tp] child tid={child}");
+    if child <= 0 || !alvo.tids().contains(&child) {
+        return Err("child thread not present".into());
+    }
+
+    // Anexa à NOSSA thread e confirma que parou no parque, então dirige o bridge.
+    luaria::remote::parar(child).map_err(|e| format!("attach child: {e}"))?;
+    if let Some(rip) = alvo.rip(child) {
+        println!("[tp] child rip={rip:#x} (park={park:#x})");
+    }
+    let cs =
+        luaria::remote::Sessao::ja_parada(child).map_err(|e| format!("sessao child: {e}"))?;
+    let r2 = cs
+        .chamar(&alvo, stub, [0, 0, 0, 0, 0, 0], trap, 0)
+        .map_err(|e| format!("bridge on own thread: {e}"))?;
+    println!(
+        "[tp] bridge ret on own thread = {r2:#x} (expected 0x2a) -> {}",
+        if r2 == 0x2a { "PASS" } else { "FAIL" }
+    );
+
+    // Encerra a thread própria apontando rip para um `exit(60)` e DESANEXANDO
+    // (DETACH retoma a thread e ela sai sozinha). Solta a Sessao da criança
+    // ANTES: o Drop dela restauraria os regs do parque e desfaria o exit.
+    drop(cs);
+    if let Some(mut r) = tp_regs(child) {
+        let exit_stub = region + 0x380;
+        alvo.escrever(exit_stub, &[0xB8, 0x3C, 0x00, 0x00, 0x00, 0x31, 0xFF, 0x0F, 0x05])
+            .ok();
+        r[16] = exit_stub; // rip
+        luaria::remote::setregs(
+            child,
+            &unsafe { std::mem::transmute::<[u64; 27], luaria::remote::Regs>(r) },
+        )
+        .ok();
+        luaria::remote::soltar(child);
+        std::thread::sleep(Duration::from_millis(30));
+        println!("[tp] child still present: {}", alvo.tids().contains(&child));
+    }
+    println!("[tp] done");
+    Ok(())
+}
+
 /// Escreve o estado atual (pid/base/hook) em /tmp/luaria-state.json para um
 /// relançamento não precisar re-derivá-los.
 fn cmd_state(_args: &[String]) {
@@ -1403,5 +1654,44 @@ fn cmd_servir(args: &[String]) {
             Err(e) => println!("[servir] n={n} error: {e}"),
         }
         std::thread::sleep(std::time::Duration::from_secs(intervalo));
+    }
+}
+
+#[cfg(test)]
+mod tp_tests {
+    use super::{SHELLCODE_CLONE, SHELLCODE_EXEC};
+
+    #[test]
+    fn clone_shellcode_layout() {
+        assert_eq!(SHELLCODE_CLONE.len(), 67);
+        assert_eq!(&SHELLCODE_CLONE[0..3], &[0x48, 0x8B, 0x1F]); // mov rbx,[rdi]
+        assert_eq!(&SHELLCODE_CLONE[11..15], &[0x48, 0x83, 0xEB, 0x10]); // sub rbx,16
+        assert_eq!(
+            u32::from_le_bytes(SHELLCODE_CLONE[23..27].try_into().unwrap()),
+            56
+        );
+        assert_eq!(
+            u32::from_le_bytes(SHELLCODE_CLONE[28..32].try_into().unwrap()),
+            0x10D00
+        );
+        assert_eq!(&SHELLCODE_CLONE[35..37], &[0x31, 0xD2]); // xor edx,edx
+        assert_eq!(&SHELLCODE_CLONE[37..40], &[0x45, 0x31, 0xD2]); // xor r10d,r10d
+        assert_eq!(&SHELLCODE_CLONE[40..43], &[0x45, 0x31, 0xC0]); // xor r8d,r8d
+        assert_eq!(&SHELLCODE_CLONE[43..45], &[0x0F, 0x05]); // syscall
+        assert_eq!(&SHELLCODE_CLONE[45..48], &[0x48, 0x85, 0xC0]); // test rax,rax
+        assert_eq!(&SHELLCODE_CLONE[48..50], &[0x74, 0x0B]); // je +11 -> 61
+        assert_eq!(&SHELLCODE_CLONE[50..54], &[0x4C, 0x8B, 0x6F, 0x18]); // mov r13,[rdi+24]
+        assert_eq!(&SHELLCODE_CLONE[54..58], &[0x49, 0x89, 0x45, 0x00]); // mov [r13],rax
+        assert_eq!(&SHELLCODE_CLONE[60..61], &[0xC3]); // ret
+        assert_eq!(&SHELLCODE_CLONE[61..63], &[0x31, 0xED]); // child: xor ebp,ebp
+        assert_eq!(&SHELLCODE_CLONE[65..67], &[0xFF, 0xE0]); // child: jmp rax
+    }
+
+    #[test]
+    fn exec_shellcode_layout() {
+        assert_eq!(SHELLCODE_EXEC.len(), 35);
+        assert_eq!(&SHELLCODE_EXEC[0..3], &[0x48, 0x89, 0xFB]); // mov rbx,rdi
+        assert_eq!(&SHELLCODE_EXEC[30..32], &[0xFF, 0xD0]); // call rax
+        assert_eq!(&SHELLCODE_EXEC[32..35], &[0x41, 0xFF, 0xE4]); // jmp r12
     }
 }
