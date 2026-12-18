@@ -16,7 +16,7 @@ pub struct Faixa {
     pub caminho: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Alvo {
     pub pid: i32,
     pub base: u64,

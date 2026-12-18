@@ -27,6 +27,17 @@ pub const OFF_SU: usize = 0x800;
 /// Slots da barreira GC e do `lua_setupvalue` do jogo, chamados por `call [rip+slot]`.
 pub const OFF_SLOT_BARRIERF: usize = 0xfd8;
 pub const OFF_SLOT_LUA_SETUPVALUE: usize = 0xfe0;
+/// Stub de syscall `mmap` cru (parte final livre, 0x884..0xFD8 é deserto).
+/// `mov %rcx,%r10; mov $9,%eax; syscall; ret` — a `Sessao::chamar` entrega o
+/// 4º arg em RCX (convenção SysV) e o kernel quer em R10; o wrapper do PLT do
+/// jogo fazia essa ponte, mas VIVE NA PÁGINA DESCOMPACTADA do jogo
+/// (base+0xd87000, zeros no arquivo) e JÁ MATOU o filho own-thread ao voltar
+/// de dentro dela (2026-12-18 16:41, coredump core1641: regs = pós-syscall
+/// mmap(0,0x90000,RWX,PRIVATE|ANON), rip em dados +0xd8717f, erro 7). Rodar o
+/// syscall nós mesmos remove o wrapper frágil do caminho.
+pub const OFF_SYSCALL_MMAP: usize = 0xfb0;
+pub const SYSCALL_MMAP: [u8; 12] =
+    [0x49, 0x89, 0xca, 0xb8, 0x09, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3, 0x90];
 
 /// Tag de string no TValue (no build medido: `luaS_newlstr` grava 6 em `ts+2`). 5 é vector.
 pub const TT_STRING: u32 = 6;
@@ -40,6 +51,7 @@ pub fn montar_pagina(pushlstring: u64, barrierf: u64, setupvalue: u64, ptr_anel:
     pagina[OFF_SLOT_BARRIERF..OFF_SLOT_BARRIERF + 8].copy_from_slice(&barrierf.to_le_bytes());
     pagina[OFF_SLOT_LUA_SETUPVALUE..OFF_SLOT_LUA_SETUPVALUE + 8].copy_from_slice(&setupvalue.to_le_bytes());
     pagina[OFF_PTR_ANEL..OFF_PTR_ANEL + 8].copy_from_slice(&ptr_anel.to_le_bytes());
+    pagina[OFF_SYSCALL_MMAP..OFF_SYSCALL_MMAP + SYSCALL_MMAP.len()].copy_from_slice(&SYSCALL_MMAP);
     pagina
 }
 

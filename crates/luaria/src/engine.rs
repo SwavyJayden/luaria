@@ -184,6 +184,10 @@ pub struct Motor {
     /// Região mmap anônima RWX da arena do runtime sintético (ver `TAM_ARENA`).
     /// 0 = ainda não criada.
     pub arena: std::cell::Cell<u64>,
+    /// Stub cru de `mmap` (12 B) no fim da página da ponte — ver
+    /// `ponte_nativas::OFF_SYSCALL_MMAP`. 0 = ainda não montada; nesse caso
+    /// `mmap_anonimo` cai no stub do PLT (wrapper do jogo, frágil).
+    pub syscall_stub: std::cell::Cell<u64>,
     pub indice: crate::eh_frame::Indice,
     /// Primeiros bytes da seção de código do último chunk compilado: serve para
     /// localizar o campo `code` do Proto em runtime (o offset muda por build).
@@ -293,6 +297,7 @@ impl Motor {
             regiao: Default::default(),
             ring: Default::default(),
             arena: Default::default(),
+            syscall_stub: Default::default(),
             identidade: Identidade {
                 pid,
                 inicio: crate::process::inicio_do_processo(pid).unwrap_or(0),
@@ -782,9 +787,12 @@ impl Motor {
             }
         }
         // o bytecode público numera opcode pela ordem do enum; este build
-        // embaralha os valores, então traduz antes de entregar ao loader
+        // embaralha os valores, então traduz antes de entregar ao loader.
+        // A cópia p/ chunk_compilado é INCONDICIONAL (crítica round-2, 4b):
+        // se `code_section` falhasse, o buffer do chunk ANTERIOR sobrevivia e
+        // ce_exp seria computado do chunk errado -> REJEITADO/ATENÇÃO falsos.
+        *self.chunk_compilado.borrow_mut() = b.clone();
         if let Some(code) = crate::opcodes::code_section(&b, 0) {
-            *self.chunk_compilado.borrow_mut() = b.clone();
             log.push(format!(
                 "code section[0..96] canonico: {}",
                 hex(&code[..code.len().min(96)])
@@ -979,6 +987,12 @@ impl Motor {
         if self.alvo.bytes(pagina, ponte_nativas::TAM_PAGINA).map_or(true, |atual| atual != esperado) {
             self.alvo.escrever(pagina, &esperado).map_err(|e| ErroMotor::Io(e.to_string()))?;
         }
+        // O stub cru de mmap mora no fim desta página (ver OFF_SYSCALL_MMAP):
+        // readback OK ⇒ todas as mmaps seguintes dispensam o wrapper do jogo.
+        let st = pagina + ponte_nativas::OFF_SYSCALL_MMAP as u64;
+        if self.alvo.bytes(st, ponte_nativas::SYSCALL_MMAP.len()).is_ok_and(|b| b == ponte_nativas::SYSCALL_MMAP) {
+            self.syscall_stub.set(st);
+        }
         if pagina != guardada || anel != guardado_anel {
             self.alvo.escrever(stub + OFF_PONTE_PAGINA, &pagina.to_le_bytes()).map_err(|e| ErroMotor::Io(e.to_string()))?;
             self.alvo.escrever(stub + OFF_PONTE_ANEL, &anel.to_le_bytes()).map_err(|e| ErroMotor::Io(e.to_string()))?;
@@ -998,14 +1012,31 @@ impl Motor {
 
     /// mmap anônimo dentro do cliente, chamado remotamente com a thread parada.
     fn mmap_anonimo(&self, sessao: &Sessao, trap: u64, tam: usize, prot: u64) -> Result<u64, ErroMotor> {
-        let mmap = crate::plt::Imports::load(&self.elf)
-            .stub("mmap")
-            .ok_or_else(|| ErroMotor::Io("payload does not import mmap".into()))?;
+        // Preferir NOSSO stub cru (fim da página da ponte, readback verificado):
+        // o wrapper PLT→GOT do jogo vive na página descompactada (base+0xd87000)
+        // e já devolveu para dados matando o filho own-thread (2026-12-18
+        // 16:41, coredump core1641). O PLT fica como fallback só até a página
+        // da ponte estar montada (a criação DA PÁGINA é o próprio chamador).
+        let st = self.syscall_stub.get();
+        let (fn_mmap, cru) = if st != 0
+            && self
+                .alvo
+                .bytes(st, ponte_nativas::SYSCALL_MMAP.len())
+                .is_ok_and(|b| b == ponte_nativas::SYSCALL_MMAP)
+        {
+            (st, true)
+        } else {
+            let mmap = crate::plt::Imports::load(&self.elf)
+                .stub("mmap")
+                .ok_or_else(|| ErroMotor::Io("payload does not import mmap".into()))?;
+            (self.alvo.base + mmap, false)
+        };
+        eprintln!("[stage] mmap_anonimo({tam:#x}, prot={prot}) via {}", if cru { "stub-raw" } else { "plt-wrapper" });
         const MAP_PRIVADO_ANONIMO: u64 = 0x22;
         let r = sessao
             .chamar(
                 &self.alvo,
-                self.alvo.base + mmap,
+                fn_mmap,
                 [0, tam as u64, prot, MAP_PRIVADO_ANONIMO, u64::MAX, 0],
                 trap,
                 0,
@@ -1020,7 +1051,7 @@ impl Motor {
         // para as próprias arenas — causa raiz do bug cand de 2026-12-18 (F4-F7).
         self.alvo
             .atualizar_faixas()
-            .map_err(|e| ErroMotor::Io(format!("maps pós-mmap ilegível: {e}")))?;
+            .map_err(|e| ErroMotor::Io(format!("maps pós-mmap ilegível: {e} (arena órfã {r:#x} +0x{tam:x} não devolvida)")))?;
         Ok(r)
     }
 
@@ -3870,22 +3901,31 @@ impl Motor {
                 proto = p;
             }
         }
-        if proto != 0 {
-            let actual = self.alvo.u64_em(cl + 0x18).unwrap_or(0);
-            if actual != proto {
-                // NUNCA trocar um Proto cuja própria cadeia é legível (env +
-                // codeentry mapeados). Medido 2026-12-18: esta escrita trocou o
-                // proto staged (certo) por um objeto-lixo do heap; o VM leu
-                // memória crua (começando em NOP 0x90) como bytecode — chunk
-                // nunca executou, 1 dispatch de lixo, `[exec] ok` mentiroso.
-                let a_env = if actual >= 0x10_000 { self.alvo.u64_em(actual + 0x20).unwrap_or(0) } else { 0 };
-                let a_ce = if actual >= 0x10_000 { self.alvo.u64_em(actual + 0x28).unwrap_or(0) } else { 0 };
-                let actual_valido = actual >= 0x10_000
-                    && a_env >= 0x10_000
-                    && self.alvo.bytes(a_env, 8).is_ok()
-                    && a_ce >= 0x10_000
-                    && self.alvo.bytes(a_ce, 4).is_ok();
-                if actual_valido {
+        let actual = self.alvo.u64_em(cl + 0x18).unwrap_or(0);
+        let a_env = if actual >= 0x10_000 { self.alvo.u64_em(actual + 0x20).unwrap_or(0) } else { 0 };
+        let a_ce = if actual >= 0x10_000 { self.alvo.u64_em(actual + 0x28).unwrap_or(0) } else { 0 };
+        let actual_valido = actual >= 0x10_000
+            && a_env >= 0x10_000
+            && self.alvo.bytes(a_env, 8).is_ok()
+            && a_ce >= 0x10_000
+            && self.alvo.bytes(a_ce, 4).is_ok();
+        if proto == 0 && !actual_valido {
+            // No-run GARANTIDO: a closure não tem Proto válido E não há candidato
+            // pra consertar. Antes disto (crítica round-2, item 3) o motor só
+            // logava e SEGUIA — o luaD_call voltava após 1 dispatch de bytes
+            // lixo e `[exec] ok` mentia de novo (a classe do incidente
+            // 2026-12-18). Falhar limpo aqui fecha essa classe no exit-status.
+            return Err(ErroMotor::Io(format!(
+                "closure {cl:#x} sem Proto válido ([+0x18]={actual:#x}, nenhum candidato)"
+            )));
+        }
+        if proto != 0 && actual != proto {
+            // NUNCA trocar um Proto cuja própria cadeia é legível (env +
+            // codeentry mapeados). Medido 2026-12-18: esta escrita trocou o
+            // proto staged (certo) por um objeto-lixo do heap; o VM leu
+            // memória crua (começando em NOP 0x90) como bytecode — chunk
+            // nunca executou, 1 dispatch de lixo, `[exec] ok` mentiroso.
+            if actual_valido {
                     // Observabilidade (crítica F3): se o `actual` mantido NÃO
                     // casa ce_exp, é proto válido de OUTRO chunk — o run vai
                     // acontecer sobre o closure errado. Warn now, error depois
@@ -3928,9 +3968,8 @@ impl Motor {
                         log.push(format!("[F+0x18] {actual:#x} -> proto {proto:#x} (casa ce_exp)"));
                     }
                 }
-            }
-        } else {
-            log.push("nenhum candidato a Proto válido na closure".into());
+        } else if proto == 0 {
+            log.push("nenhum candidato a Proto válido na closure (corrente atual mantida)".into());
         }
         // O precall (caminho Lua) anda numa cadeia de envs via [env+0xC0] quando
         // o global +0x7392320 != 0. Em L de burst o env é meio-inicializado e a

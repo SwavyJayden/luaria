@@ -695,7 +695,7 @@ fn cmd_findglobal(args: &[String]) {
     let needle = nome.as_bytes();
     let mut tstrings = Vec::new();
     let mut total_lido = 0u64;
-    let faixas = alvo.faixas.borrow();
+    let faixas = alvo.faixas.borrow().clone();
     for f in faixas.iter().filter(|f| f.perm.starts_with('r')) {
         let mut a = f.ini;
         while a < f.fim {
