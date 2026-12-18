@@ -1757,10 +1757,18 @@ impl Motor {
                 let cfg = region + 0x100;
                 let execargs = region + 0x280;
                 let park = region + 0x300;
+                let stub = region + 0x340;
                 let tid_slot = region + 0x3C0;
                 self.alvo.escrever(region, &SC_CLONE).map_err(|e| ErroMotor::Io(e.to_string()))?;
                 self.alvo.escrever(region + 0x200, &SC_EXEC).map_err(|e| ErroMotor::Io(e.to_string()))?;
                 self.alvo.escrever(park, &[0xEB, 0xFE]).ok();
+                // ret stub (mov eax,0x2a; ret): o PRIMEIRO call do SC_EXEC na
+                // criança cai aqui e volta limpo pro parque. Sem isto ea[0]=0 e
+                // a criança chama NULL → SIGSEGV dentro do processo → handler
+                // de crash do Roblox congela o mundo → chamar pendura (causa
+                // da morte das tentativas de 16:00).
+                self.alvo.escrever(stub, &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3])
+                    .map_err(|e| ErroMotor::Io(e.to_string()))?;
                 let mut sc = [0u8; 32];
                 sc[0..8].copy_from_slice(&(stack + stack_sz).to_le_bytes());
                 sc[8..16].copy_from_slice(&(region + 0x200).to_le_bytes());
@@ -1768,6 +1776,7 @@ impl Motor {
                 sc[24..32].copy_from_slice(&tid_slot.to_le_bytes());
                 self.alvo.escrever(cfg, &sc).map_err(|e| ErroMotor::Io(e.to_string()))?;
                 let mut ea = [0u8; 56];
+                ea[0..8].copy_from_slice(&stub.to_le_bytes()); // alvo do 1º call da criança
                 ea[48..56].copy_from_slice(&park.to_le_bytes());
                 self.alvo.escrever(execargs, &ea).map_err(|e| ErroMotor::Io(e.to_string()))?;
                 // run the clone shellcode on the clean borrowed thread
