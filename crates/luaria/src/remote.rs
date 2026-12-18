@@ -280,7 +280,50 @@ impl Sessao {
         unsafe { ptrace(PTRACE_CONT, self.tid, std::ptr::null_mut(), std::ptr::null_mut()) };
 
         let mut st = 0;
-        unsafe { waitpid(self.tid, &mut st, 0) };
+        // LUARIA_CHAMAR_TIMEOUT = segundos de tolerância (padrão 25; 0 = para
+        // sempre, comportamento antigo). O waitpid pelado PENDURAVA para
+        // sempre quando o evento de parada nunca chegava — foi assim que as
+        // tentativas own-thread de 2026-12-18 (15:55 e 16:02) morreram sem
+        // UMA linha de diagnóstico: o evento do tid emprestado não veio
+        // (possível handler de crash do Roblox interceptando o evento do
+        // filho, ou corrida de group-stop). Com prazo, PARAMOS a thread com
+        // INTERRUPT e despejamos ONDE ela estava de verdade (rip relativo à
+        // base) e devolvemos erro — o cliente sobrevive e o log prova a causa.
+        let limite = std::env::var("LUARIA_CHAMAR_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(25u64);
+        let inicio = std::time::Instant::now();
+        loop {
+            // WNOHANG = 1 (não usamos a crate libc; extern pelado acima)
+            if unsafe { waitpid(self.tid, &mut st, 1) } != 0 {
+                break;
+            }
+            if limite > 0 && inicio.elapsed().as_secs() >= limite {
+                unsafe { ptrace(PTRACE_INTERRUPT, self.tid, std::ptr::null_mut(), std::ptr::null_mut()) };
+                let mut sti = 0;
+                unsafe { waitpid(self.tid, &mut sti, 0) };
+                let onde = match regs(self.tid) {
+                    Ok(r) => format!(
+                        "rip={:#x} (+{:#x}) rsp={:#x} rax={:#x} rdi={:#x}",
+                        r.rip,
+                        r.rip.wrapping_sub(alvo.base),
+                        r.rsp,
+                        r.rax,
+                        r.rdi
+                    ),
+                    Err(e) => format!("regs ilegíveis: {e}"),
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "chamar tid {} TIMEOUT {}s: fn={fn_addr:#x} args0={} {onde}",
+                        self.tid, limite, args[0]
+                    ),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let sig = st & 0xff;
         // SIGSEGV dentro da chamada (finalize pós-print do corpo do print ou VM
         // em runaway após o redispatch): aborta a execução e força o thread de
