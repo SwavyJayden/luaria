@@ -990,7 +990,13 @@ impl Motor {
         // O stub cru de mmap mora no fim desta página (ver OFF_SYSCALL_MMAP):
         // readback OK ⇒ todas as mmaps seguintes dispensam o wrapper do jogo.
         let st = pagina + ponte_nativas::OFF_SYSCALL_MMAP as u64;
-        if self.alvo.bytes(st, ponte_nativas::SYSCALL_MMAP.len()).is_ok_and(|b| b == ponte_nativas::SYSCALL_MMAP) {
+        let rb = self.alvo.bytes(st, ponte_nativas::SYSCALL_MMAP.len());
+        eprintln!(
+            "[stage] ponte pagina={pagina:#x} stub-readback={:?} esperado={:02x?}",
+            rb.as_deref().ok(),
+            ponte_nativas::SYSCALL_MMAP
+        );
+        if rb.is_ok_and(|b| b == ponte_nativas::SYSCALL_MMAP) {
             self.syscall_stub.set(st);
         }
         if pagina != guardada || anel != guardado_anel {
@@ -1031,7 +1037,11 @@ impl Motor {
                 .ok_or_else(|| ErroMotor::Io("payload does not import mmap".into()))?;
             (self.alvo.base + mmap, false)
         };
-        eprintln!("[stage] mmap_anonimo({tam:#x}, prot={prot}) via {}", if cru { "stub-raw" } else { "plt-wrapper" });
+        eprintln!(
+            "[stage] mmap_anonimo({tam:#x}, prot={prot}) via {} (cell={:#x})",
+            if cru { "stub-raw" } else { "plt-wrapper" },
+            st
+        );
         const MAP_PRIVADO_ANONIMO: u64 = 0x22;
         let r = sessao
             .chamar(
@@ -1052,6 +1062,26 @@ impl Motor {
         self.alvo
             .atualizar_faixas()
             .map_err(|e| ErroMotor::Io(format!("maps pós-mmap ilegível: {e} (arena órfã {r:#x} +0x{tam:x} não devolvida)")))?;
+        // Âncora geral do stub cru (a da página da ponte é caminho MORTO neste
+        // payload: a checagem de prólogos desliga as nativas ANTES de
+        // preparar_ponte — medido 2026-12-18 17:05, `cell=0x0`). Plantamos nos
+        // últimos 64 B de qualquer região RWX NOSSA recém-criada: arena
+        // (staging sobe do início, cauda nunca tocada) e ring (maior offset
+        // documentado = pfake+0x60 em ring+0x80060; 0x81000..0x90000 deserto).
+        // Assim o primeiro RWX criado (arena) habilita o stub para o ring —
+        // que foi o sítio exato da morte rodata (rsi=0x90000).
+        if prot & 4 != 0 && tam >= 0x1_0000 && self.syscall_stub.get() == 0 {
+            let st2 = r + tam as u64 - 0x40;
+            if self.alvo.escrever(st2, &ponte_nativas::SYSCALL_MMAP).is_ok()
+                && self
+                    .alvo
+                    .bytes(st2, ponte_nativas::SYSCALL_MMAP.len())
+                    .is_ok_and(|b| b == ponte_nativas::SYSCALL_MMAP)
+            {
+                self.syscall_stub.set(st2);
+                eprintln!("[stage] syscall-stub plantado em {st2:#x} (região {r:#x}+0x{tam:x})");
+            }
+        }
         Ok(r)
     }
 
