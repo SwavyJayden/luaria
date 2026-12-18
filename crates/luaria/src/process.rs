@@ -1,6 +1,7 @@
 //! Acesso a um processo vivo: memória via `process_vm_*`, parada de threads via
 //! `ptrace`, chamada remota e mapeamento do payload.
 
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 
@@ -21,7 +22,14 @@ pub struct Alvo {
     pub base: u64,
     pub exec: (u64, u64),
     pub caminho: String,
-    pub faixas: Vec<Faixa>,
+    /// Snapshot de `/proc/<pid>/maps` com mutabilidade interior: `mmap_anonimo`
+    /// (via `Sessao`, só `&self`) cria faixas DURANTE o run e precisa atualizar
+    /// aqui — com snapshot congelado no attach, `dentro_do_processo` sumariamente
+    /// rejeitava as arenas do próprio harness e os gates de correção que o usam
+    /// (cand-loop, hash-walk, salvaguardas deser-cache) pulavam silenciosamente
+    /// (classe F4-F7 da crítica de 2026-12-18; o cand-loop perdeu o proto certo
+    /// exatamente assim).
+    pub faixas: RefCell<Vec<Faixa>>,
 }
 
 fn ler_maps(pid: i32) -> io::Result<Vec<Faixa>> {
@@ -208,7 +216,7 @@ mod testes {
             base: 0,
             exec: (0, 0),
             caminho: String::new(),
-            faixas: vec![faixa(0x1000, 0x5000, "rw-p"), faixa(0x8000, 0xa000, "r-xp")],
+            faixas: std::cell::RefCell::new(vec![faixa(0x1000, 0x5000, "rw-p"), faixa(0x8000, 0xa000, "r-xp")]),
         };
         assert!(alvo.regiao_gravavel(0x1000, 0x4000));
         assert!(!alvo.regiao_gravavel(0x1000, 0x5000));
@@ -267,13 +275,14 @@ impl Alvo {
         if base == u64::MAX {
             return Err(io::Error::new(io::ErrorKind::NotFound, "payload not mapped"));
         }
-        Ok(Alvo { pid, base, exec, caminho, faixas })
+        Ok(Alvo { pid, base, exec, caminho, faixas: RefCell::new(faixas) })
     }
 
     /// Relê `/proc/<pid>/maps`: o heap cresce e o mmap remoto cria faixas novas,
     /// e os testes de ponteiro (`dentro_do_processo`/`gravavel`) usam o snapshot.
-    pub fn atualizar_faixas(&mut self) -> io::Result<()> {
-        self.faixas = ler_maps(self.pid)?;
+    /// `&self` (RefCell) para poder ser chamado de dentro de `mmap_anonimo`.
+    pub fn atualizar_faixas(&self) -> io::Result<()> {
+        *self.faixas.borrow_mut() = ler_maps(self.pid)?;
         Ok(())
     }
 
@@ -399,13 +408,14 @@ impl Alvo {
     /// Endereço cai numa faixa de memória do processo? Usado antes de seguir
     /// ponteiros lidos da memória (um valor podre viraria leitura de lixo).
     pub fn dentro_do_processo(&self, addr: u64) -> bool {
-        self.faixas.iter().any(|f| addr >= f.ini && addr < f.fim)
+        self.faixas.borrow().iter().any(|f| addr >= f.ini && addr < f.fim)
     }
 
     /// Endereço cai numa faixa gravável? É o filtro do patch de código: o
     /// `code` de uma proto está no heap, nunca no segmento executável.
     pub fn gravavel(&self, addr: u64) -> bool {
         self.faixas
+            .borrow()
             .iter()
             .any(|f| addr >= f.ini && addr < f.fim && f.perm.starts_with("rw"))
     }
@@ -416,6 +426,7 @@ impl Alvo {
     pub fn regiao_gravavel(&self, addr: u64, tam: u64) -> bool {
         addr.checked_add(tam).is_some_and(|fim| {
             self.faixas
+                .borrow()
                 .iter()
                 .any(|f| f.ini <= addr && fim <= f.fim && f.perm.starts_with("rw"))
         })

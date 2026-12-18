@@ -695,7 +695,8 @@ fn cmd_findglobal(args: &[String]) {
     let needle = nome.as_bytes();
     let mut tstrings = Vec::new();
     let mut total_lido = 0u64;
-    for f in alvo.faixas.iter().filter(|f| f.perm.starts_with('r')) {
+    let faixas = alvo.faixas.borrow();
+    for f in faixas.iter().filter(|f| f.perm.starts_with('r')) {
         let mut a = f.ini;
         while a < f.fim {
             let n = (f.fim - a).min(1 << 20) as usize;
@@ -722,7 +723,7 @@ fn cmd_findglobal(args: &[String]) {
     // 2. nós de tabela: qword == TString* seguido de tt == 5 (LUA_TSTRING)
     for ts in tstrings.iter().take(64) {
         let pat = ts.to_le_bytes();
-        for f in alvo.faixas.iter().filter(|f| f.perm.starts_with('r')) {
+        for f in faixas.iter().filter(|f| f.perm.starts_with('r')) {
             let mut a = f.ini;
             while a < f.fim {
                 let n = (f.fim - a).min(1 << 20) as usize;

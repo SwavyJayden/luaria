@@ -1014,6 +1014,13 @@ impl Motor {
         if r == u64::MAX || r == 0 || r >= 0x8000_0000_0000 {
             return Err(ErroMotor::Io(format!("remote mmap failed ({r:#x})")));
         }
+        // A faixa nova precisa entrar no snapshot IMEDIATAMENTE: ainda na mesma
+        // tentativa, gates de legitimidade (`dentro_do_processo`/`gravavel`)
+        // consomem-no. Com snapshot congelado no attach, o harness fica cego
+        // para as próprias arenas — causa raiz do bug cand de 2026-12-18 (F4-F7).
+        self.alvo
+            .atualizar_faixas()
+            .map_err(|e| ErroMotor::Io(format!("maps pós-mmap ilegível: {e}")))?;
         Ok(r)
     }
 
@@ -1045,9 +1052,8 @@ impl Motor {
         // quando lê abaixo de top, usa o fim da faixa de memória que contém top
         // como teto (a pilha alocada está dentro dela; folga levemente supervalorizada).
         if stack_last < top {
-            if let Some(f) = self
-                .alvo
-                .faixas
+            let fx = self.alvo.faixas.borrow();
+            if let Some(f) = fx
                 .iter()
                 .find(|f| top >= f.ini && top < f.fim && f.perm.contains('r'))
             {
@@ -2244,6 +2250,12 @@ impl Motor {
                 0,
             )
             .map_err(|e| ErroMotor::Io(e.to_string()))?;
+        // luau_load aloca no allocator do jogo, que pode ter crescido via mmap
+        // nova: as ponteiros da deser-cache (arr/msk) e suas salvaguardas, e o
+        // hash-walk rico, consultam o snapshot (`dentro_do_processo`). Sem este
+        // refresh, salvaguardas de regiões recém-alocadas eram puladas em
+        // silêncio (F5) -> restaurar_dados devolvia menos do que o load suja.
+        self.alvo.atualizar_faixas().ok();
         log.push(format!(
             "cl_slot pós-load={:#x}",
             self.alvo.u64_em(self.alvo.base + 0x6dac840).unwrap_or(0)
@@ -3805,12 +3817,22 @@ impl Motor {
         let mut proto = 0u64;
         for off in [0x18u64, 0x10, 0x08, 0x20] {
             let p = self.alvo.u64_em(cl + off).unwrap_or(0);
-            if p < 0x10_000 || !self.alvo.dentro_do_processo(p) {
+            // Legitimidade por LEITURA REAL, não por `dentro_do_processo`: as
+            // faixas são um snapshot de /proc/maps feito no attach e a arena de
+            // staging do rich-mode nasce de um mmap DURANTE o run — invisible
+            // pro snapshot (causa raiz do cand de 2026-12-18: o proto certo foi
+            // pulado porque sua arena não estava no snapshot).
+            if p < 0x10_000 {
                 continue;
             }
+            // Lê os 0x30 de uma vez (leitura all-or-nothing): garante que o
+            // pb[0x20..0x28] da linha de log abaixo existe — o gate de 8 bytes
+            // anterior abria panic com candidato legível só em parte (F8).
+            let Ok(pb) = self.alvo.bytes(p, 0x30) else {
+                continue;
+            };
             let ce = self.alvo.u64_em(p + 0x28).unwrap_or(0);
-            let pb = self.alvo.bytes(p, 0x30).unwrap_or_default();
-            let cb = if ce != 0 && self.alvo.dentro_do_processo(ce) {
+            let cb = if ce >= 0x10_000 {
                 self.alvo.bytes(ce, 16).unwrap_or_default()
             } else {
                 Vec::new()
@@ -3818,8 +3840,14 @@ impl Motor {
             // O primeiro byte do CE deve ser um opcode com handler preenchido na
             // tabela VM2 (0x6e8c3c0). O antigo "< 93" rejeitava o PREPVARARGS
             // (slot 147) e fazia o loop escolher um proto lixo de [F+0x10].
-            let ok = ce != 0
-                && self.alvo.dentro_do_processo(ce)
+            // + env legível: um Proto de verdade tem [P+0x20] apontando p/ env
+            // mapeado; o vizinho-lixo do heap tinha P+0x20=0x2800003fe8 (header
+            // de GC, não ponteiro) e PASSAVA só pelo handler do byte 0x90 (NOP).
+            let env_p = self.alvo.u64_em(p + 0x20).unwrap_or(0);
+            let ok = ce >= 0x10_000
+                && !cb.is_empty()
+                && env_p >= 0x10_000
+                && self.alvo.bytes(env_p, 8).is_ok()
                 && cb.first().map(|&b| {
                     self.alvo
                         .u64_em(self.alvo.base + TAB_DESPACHO + b as u64 * 8)
@@ -3845,10 +3873,61 @@ impl Motor {
         if proto != 0 {
             let actual = self.alvo.u64_em(cl + 0x18).unwrap_or(0);
             if actual != proto {
-                self.alvo
-                    .escrever(cl + 0x18, &proto.to_le_bytes())
-                    .map_err(|e| ErroMotor::Io(e.to_string()))?;
-                log.push(format!("[F+0x18] {actual:#x} -> proto {proto:#x}"));
+                // NUNCA trocar um Proto cuja própria cadeia é legível (env +
+                // codeentry mapeados). Medido 2026-12-18: esta escrita trocou o
+                // proto staged (certo) por um objeto-lixo do heap; o VM leu
+                // memória crua (começando em NOP 0x90) como bytecode — chunk
+                // nunca executou, 1 dispatch de lixo, `[exec] ok` mentiroso.
+                let a_env = if actual >= 0x10_000 { self.alvo.u64_em(actual + 0x20).unwrap_or(0) } else { 0 };
+                let a_ce = if actual >= 0x10_000 { self.alvo.u64_em(actual + 0x28).unwrap_or(0) } else { 0 };
+                let actual_valido = actual >= 0x10_000
+                    && a_env >= 0x10_000
+                    && self.alvo.bytes(a_env, 8).is_ok()
+                    && a_ce >= 0x10_000
+                    && self.alvo.bytes(a_ce, 4).is_ok();
+                if actual_valido {
+                    // Observabilidade (crítica F3): se o `actual` mantido NÃO
+                    // casa ce_exp, é proto válido de OUTRO chunk — o run vai
+                    // acontecer sobre o closure errado. Warn now, error depois
+                    // de A/B ao vivo.
+                    let a_ce0 = if a_ce >= 0x10_000 { self.alvo.bytes(a_ce, 4).unwrap_or_default() } else { Vec::new() };
+                    let aviso = if ce_exp.is_empty() || a_ce0.as_slice() == ce_exp.as_slice() {
+                        String::new()
+                    } else {
+                        format!(
+                            " ATENÇÃO: ce[0..4]={} ≠ ce_exp {} — closure pode ser de OUTRO chunk",
+                            hex(&a_ce0),
+                            hex(&ce_exp)
+                        )
+                    };
+                    log.push(format!(
+                        "[F+0x18] mantido {actual:#x} (cadeia env/ce legível; cand {proto:#x} descartado){aviso}"
+                    ));
+                } else {
+                    // Autoria, não só legibilidade: o proto candidato só pode
+                    // substituir um quebrado se seu codeentry casar byte-a-byte
+                    // com ce_exp (primeira word executável do NOSSO chunk via
+                    // por_enum). Legibilidade sozinha deixou o incidente de
+                    // 2026-12-18 instalar um objeto-lixo da heap.
+                    let ce_cand = self.alvo.u64_em(proto + 0x28).unwrap_or(0);
+                    let cb_cand = if ce_cand >= 0x10_000 {
+                        self.alvo.bytes(ce_cand, 4).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if ce_exp.is_empty() || cb_cand.as_slice() != ce_exp.as_slice() {
+                        log.push(format!(
+                            "[F+0x18] cand {proto:#x} REJEITADO (codeentry {} ≠ ce_exp {}); mantido {actual:#x}",
+                            hex(&cb_cand),
+                            hex(&ce_exp)
+                        ));
+                    } else {
+                        self.alvo
+                            .escrever(cl + 0x18, &proto.to_le_bytes())
+                            .map_err(|e| ErroMotor::Io(e.to_string()))?;
+                        log.push(format!("[F+0x18] {actual:#x} -> proto {proto:#x} (casa ce_exp)"));
+                    }
+                }
             }
         } else {
             log.push("nenhum candidato a Proto válido na closure".into());
