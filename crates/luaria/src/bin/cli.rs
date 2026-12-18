@@ -1358,32 +1358,41 @@ fn achar_lua_state(alvo: &luaria::process::Alvo, tid: i32) -> Result<u64, String
 // criança num slot e retorna (em vez de girar para sempre), para poder rodar via
 // `chamar` (que precisa do int3 de retorno).
 //   [rdi]    = SpawnConfig { child_stack(top), child_fn, child_arg, &tid_slot }
+// Marcadores embutidos (o `chamar` engole SIGSEGV como Ok(0), então o único
+// regresso fiel é O QUE FOI ESCRITO NA MEMÓRIA):
+//   [tid+8]  = marker1: child_stack, gravada ANTES do syscall (prólogo correu)
+//   [tid+16] = marker2: rax bruto do clone, gravada IMEDIATAMENTE após ( syscall
+//              correu; vale p/ pai E criança — basta "≠ sentinela" como prova)
+//   [tid]    = store final do pai (só o pai grava)
 // REX/ModRM à mão; os testes + objdump guardam os bytes (já pegamos 3 bugs de
 // encoding: JE≠JLE, xor r10d real, r8/tls zerado).
-const SHELLCODE_CLONE: [u8; 67] = [
-    0x48, 0x8B, 0x1F, // mov rbx,[rdi]         ; child_stack top
-    0x48, 0x8B, 0x6F, 0x08, // mov rbp,[rdi+8]  ; child_fn
-    0x4C, 0x8B, 0x67, 0x10, // mov r12,[rdi+16] ; child_arg
-    0x48, 0x83, 0xEB, 0x10, // sub rbx,16
-    0x48, 0x89, 0x2B, // mov [rbx],rbp
-    0x4C, 0x89, 0x63, 0x08, // mov [rbx+8],r12
-    0xB8, 0x38, 0x00, 0x00, 0x00, // mov eax,56  ; SYS_clone
-    0xBF, 0x00, 0x0D, 0x01, 0x00, // mov edi,0x10D00 (VM|FILES|SIGHAND|THREAD)
-    0x48, 0x89, 0xDE, // mov rsi,rbx
-    0x31, 0xD2, // xor edx,edx            ; parent_tidptr=0
-    0x45, 0x31, 0xD2, // xor r10d,r10d      ; child_tidptr=0 (REX.R+B -> r10d,r10d)
-    0x45, 0x31, 0xC0, // xor r8d,r8d         ; tls=0
-    0x0F, 0x05, // syscall
-    0x48, 0x85, 0xC0, // test rax,rax
-    0x74, 0x0B, // je +11 -> child (offset 61). JE (não JLE): clone falho é negativo
-    0x4C, 0x8B, 0x6F, 0x18, // parent: mov r13,[rdi+24] ; &tid_slot
-    0x49, 0x89, 0x45, 0x00, // mov [r13],rax          ; store child tid
-    0x31, 0xC0, // xor eax,eax
-    0xC3, // ret (chamar volta pelo int3)
-    0x31, 0xED, // child: xor ebp,ebp
-    0x58, // pop rax
-    0x5F, // pop rdi
-    0xFF, 0xE0, // jmp rax
+const SHELLCODE_CLONE: [u8; 79] = [
+    0x48, 0x8B, 0x1F, //  0: mov rbx,[rdi]        ; child_stack top
+    0x48, 0x8B, 0x6F, 0x08, //  3: mov rbp,[rdi+8]   ; child_fn
+    0x4C, 0x8B, 0x67, 0x10, //  7: mov r12,[rdi+16]  ; child_arg
+    0x4C, 0x8B, 0x6F, 0x18, // 11: mov r13,[rdi+24]  ; &tid_slot (cedo)
+    0x49, 0x89, 0x5D, 0x08, // 15: mov [r13+8],rbx   ; MARKER1 (prólogo correu)
+    0x48, 0x83, 0xEB, 0x10, // 19: sub rbx,16
+    0x48, 0x89, 0x2B, // 23: mov [rbx],rbp
+    0x4C, 0x89, 0x63, 0x08, // 26: mov [rbx+8],r12
+    0xB8, 0x38, 0x00, 0x00, 0x00, // 30: mov eax,56   ; SYS_clone
+    0xBF, 0x00, 0x0D, 0x01, 0x00, // 35: mov edi,0x10D00 (VM|FILES|SIGHAND|THREAD)
+    0x48, 0x89, 0xDE, // 40: mov rsi,rbx
+    0x31, 0xD2, // 43: xor edx,edx            ; parent_tidptr=0
+    0x45, 0x31, 0xD2, // 45: xor r10d,r10d     ; child_tidptr=0 (REX.R+B)
+    0x45, 0x31, 0xC0, // 48: xor r8d,r8d       ; tls=0
+    0x0F, 0x05, // 51: syscall
+    0x49, 0x89, 0x45, 0x10, // 53: mov [r13+16],rax  ; MARKER2 (rax bruto)
+    0x48, 0x85, 0xC0, // 57: test rax,rax
+    0x74, 0x0B, // 60: je +11 -> 73 (child). JE: clone falho é negativo
+    0x49, 0x89, 0x45, 0x00, // 62: mov [r13],rax     ; parent: store tid
+    0x31, 0xC0, // 66: xor eax,eax
+    0xC3, // 68: ret (chamar volta pelo int3)
+    0x90, 0x90, 0x90, 0x90, // 69: padding até 73
+    0x31, 0xED, // 73: child: xor ebp,ebp
+    0x58, // 75: pop rax
+    0x5F, // 76: pop rdi
+    0xFF, 0xE0, // 77: jmp rax
 ];
 const SHELLCODE_EXEC: [u8; 35] = [
     0x48, 0x89, 0xFB, // mov rbx,rdi
@@ -1531,8 +1540,30 @@ fn thread_probe(args: &[String]) -> Result<(), String> {
     alvo.escrever(region + 0x200, &SHELLCODE_EXEC)
         .map_err(|e| e.to_string())?;
     alvo.escrever(park, &[0xEB, 0xFE]).ok(); // jmp $
-    alvo.escrever(stub, &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]).ok(); // mov eax,0x2a; ret
-    alvo.escrever(tid_slot, &0u64.to_le_bytes()).ok();
+    alvo.escrever(stub, &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3])
+        .map_err(|e| e.to_string())?; // mov eax,0x2a; ret
+    // Sentinela em 3 slots: tid (store final do pai), +8 (marker1: prólogo),
+    // +16 (marker2: rax bruto pós-syscall). O `chamar` engole SIGSEGV como
+    // Ok(0), então a ÚNICA evidência fiel é o que aterrou na memória.
+    let sentinela: u64 = 0xdead_beef_dead_beef;
+    let mut sent = [0u8; 24];
+    for w in sent.chunks_mut(8) {
+        w.copy_from_slice(&sentinela.to_le_bytes());
+    }
+    alvo.escrever(tid_slot, &sent).map_err(|e| e.to_string())?;
+
+    // Controlo de mecanismo NA MESMA thread, antes do clone: um stub puro
+    // (mov eax,0x2a; ret) tem de voltar com 0x2a. Se vier 0, o chamar está a
+    // engolir um SIGSEGV (fake success) — e o problema é o mecanismo, não o
+    // shellcode.
+    let ctrl = sessao.chamar(&alvo, stub, [0, 0, 0, 0, 0, 0], trap, 0);
+    match ctrl {
+        Ok(v) => println!(
+            "[tp] control stub ret={v:#x} (expected 0x2a) -> {}",
+            if v == 0x2a { "MECHANISM OK" } else { "WRONG VALUE" }
+        ),
+        Err(e) => println!("[tp] control stub ERRO: {e}"),
+    }
     let mut ea = [0u8; 56];
     ea[0..8].copy_from_slice(&stub.to_le_bytes()); // target_fn
     ea[48..56].copy_from_slice(&park.to_le_bytes()); // park_addr
@@ -1549,16 +1580,58 @@ fn thread_probe(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("clone shellcode: {e}"))?;
     println!("[tp] clone call ret={r:#x}");
     std::thread::sleep(Duration::from_millis(50));
-    let slot_raw = alvo.u64_em(tid_slot).unwrap_or(0);
-    println!("[tp] tid_slot raw={slot_raw:#x}");
-    if slot_raw > i32::MAX as u64 {
-        return Err(format!("clone failed (rax={slot_raw:#x} = -errno)"));
-    }
-    let child = slot_raw as i32;
+    let slot_raw = alvo.u64_em(tid_slot).unwrap_or(u64::MAX);
+    let m1 = alvo.u64_em(tid_slot + 8).unwrap_or(u64::MAX);
+    let m2 = alvo.u64_em(tid_slot + 16).unwrap_or(u64::MAX);
+    println!(
+        "[tp] slots: tid={slot_raw:#x} m1={m1:#x} m2={m2:#x} (sentinel={sentinela:#x})"
+    );
+
+    let child: i32 = if slot_raw > 0 && slot_raw <= i32::MAX as u64 {
+        slot_raw as i32
+    } else {
+        // Diagnóstico por marcadores: até onde a execução chegou.
+        if slot_raw == sentinela && m1 == sentinela && m2 == sentinela {
+            println!("[tp] DIAG: nenhum store — execução não passou do prólogo (fake success do chamar?)");
+        } else if m1 == sentinela {
+            println!("[tp] DIAG: prólogo incompleto (m1 intacta)");
+        } else if m2 == sentinela {
+            println!("[tp] DIAG: parou entre prólogo e pós-syscall (m2 intacta)");
+        } else if m2 == 0 {
+            println!("[tp] DIAG: clone devolveu 0 na thread que executa (caminho da criança)");
+        } else if m2 > i32::MAX as u64 {
+            println!(
+                "[tp] DIAG: clone falhou com rax={m2:#x} (errno {})",
+                (m2 as i64).wrapping_neg()
+            );
+        }
+        // Fallback: uma irmã com o MESMO comm parada no parque é a nossa
+        // criança mesmo se o store do pai não aterrou.
+        let comm = alvo.nome_thread(tid).unwrap_or_default();
+        let sibs: Vec<i32> = alvo
+            .tids()
+            .into_iter()
+            .filter(|&t| t != tid && alvo.nome_thread(t).as_deref() == Some(comm.as_str()))
+            .collect();
+        for &s in &sibs {
+            let rip = alvo.rip(s).unwrap_or(0);
+            println!(
+                "[tp] sibling {s}: rip={rip:#x} {}",
+                if rip == park { "<- PARK (nossa criança)" } else { "" }
+            );
+        }
+        let found = sibs
+            .iter()
+            .copied()
+            .find(|&s| alvo.rip(s) == Some(park));
+        match found {
+            Some(t) => t,
+            None => return Err(format!(
+                "child thread not present (slots tid={slot_raw:#x} m1={m1:#x} m2={m2:#x}; siblings={sibs:?})"
+            )),
+        }
+    };
     println!("[tp] child tid={child}");
-    if child <= 0 || !alvo.tids().contains(&child) {
-        return Err("child thread not present".into());
-    }
 
     // Anexa à NOSSA thread e confirma que parou no parque, então dirige o bridge.
     luaria::remote::parar(child).map_err(|e| format!("attach child: {e}"))?;
@@ -1663,28 +1736,49 @@ mod tp_tests {
 
     #[test]
     fn clone_shellcode_layout() {
-        assert_eq!(SHELLCODE_CLONE.len(), 67);
+        assert_eq!(SHELLCODE_CLONE.len(), 79);
         assert_eq!(&SHELLCODE_CLONE[0..3], &[0x48, 0x8B, 0x1F]); // mov rbx,[rdi]
-        assert_eq!(&SHELLCODE_CLONE[11..15], &[0x48, 0x83, 0xEB, 0x10]); // sub rbx,16
         assert_eq!(
-            u32::from_le_bytes(SHELLCODE_CLONE[23..27].try_into().unwrap()),
+            &SHELLCODE_CLONE[11..15],
+            &[0x4C, 0x8B, 0x6F, 0x18]
+        ); // mov r13,[rdi+24] (cedo)
+        assert_eq!(
+            &SHELLCODE_CLONE[15..19],
+            &[0x49, 0x89, 0x5D, 0x08]
+        ); // marker1: mov [r13+8],rbx
+        assert_eq!(
+            &SHELLCODE_CLONE[19..23],
+            &[0x48, 0x83, 0xEB, 0x10]
+        ); // sub rbx,16
+        assert_eq!(
+            u32::from_le_bytes(SHELLCODE_CLONE[31..35].try_into().unwrap()),
             56
         );
         assert_eq!(
-            u32::from_le_bytes(SHELLCODE_CLONE[28..32].try_into().unwrap()),
+            u32::from_le_bytes(SHELLCODE_CLONE[36..40].try_into().unwrap()),
             0x10D00
         );
-        assert_eq!(&SHELLCODE_CLONE[35..37], &[0x31, 0xD2]); // xor edx,edx
-        assert_eq!(&SHELLCODE_CLONE[37..40], &[0x45, 0x31, 0xD2]); // xor r10d,r10d
-        assert_eq!(&SHELLCODE_CLONE[40..43], &[0x45, 0x31, 0xC0]); // xor r8d,r8d
-        assert_eq!(&SHELLCODE_CLONE[43..45], &[0x0F, 0x05]); // syscall
-        assert_eq!(&SHELLCODE_CLONE[45..48], &[0x48, 0x85, 0xC0]); // test rax,rax
-        assert_eq!(&SHELLCODE_CLONE[48..50], &[0x74, 0x0B]); // je +11 -> 61
-        assert_eq!(&SHELLCODE_CLONE[50..54], &[0x4C, 0x8B, 0x6F, 0x18]); // mov r13,[rdi+24]
-        assert_eq!(&SHELLCODE_CLONE[54..58], &[0x49, 0x89, 0x45, 0x00]); // mov [r13],rax
-        assert_eq!(&SHELLCODE_CLONE[60..61], &[0xC3]); // ret
-        assert_eq!(&SHELLCODE_CLONE[61..63], &[0x31, 0xED]); // child: xor ebp,ebp
-        assert_eq!(&SHELLCODE_CLONE[65..67], &[0xFF, 0xE0]); // child: jmp rax
+        assert_eq!(&SHELLCODE_CLONE[43..45], &[0x31, 0xD2]); // xor edx,edx
+        assert_eq!(&SHELLCODE_CLONE[45..48], &[0x45, 0x31, 0xD2]); // xor r10d,r10d
+        assert_eq!(&SHELLCODE_CLONE[48..51], &[0x45, 0x31, 0xC0]); // xor r8d,r8d
+        assert_eq!(&SHELLCODE_CLONE[51..53], &[0x0F, 0x05]); // syscall
+        assert_eq!(
+            &SHELLCODE_CLONE[53..57],
+            &[0x49, 0x89, 0x45, 0x10]
+        ); // marker2: mov [r13+16],rax
+        assert_eq!(&SHELLCODE_CLONE[57..60], &[0x48, 0x85, 0xC0]); // test rax,rax
+        assert_eq!(&SHELLCODE_CLONE[60..62], &[0x74, 0x0B]); // je +11
+        assert_eq!(62 + SHELLCODE_CLONE[61] as usize, 73); // je alvo = child
+        assert_eq!(
+            &SHELLCODE_CLONE[62..66],
+            &[0x49, 0x89, 0x45, 0x00]
+        ); // parent: mov [r13],rax
+        assert_eq!(SHELLCODE_CLONE[68], 0xC3); // ret
+        assert_eq!(&SHELLCODE_CLONE[69..73], &[0x90, 0x90, 0x90, 0x90]); // padding
+        assert_eq!(&SHELLCODE_CLONE[73..75], &[0x31, 0xED]); // child: xor ebp,ebp
+        assert_eq!(SHELLCODE_CLONE[75], 0x58); // pop rax
+        assert_eq!(SHELLCODE_CLONE[76], 0x5F); // pop rdi
+        assert_eq!(&SHELLCODE_CLONE[77..79], &[0xFF, 0xE0]); // jmp rax
     }
 
     #[test]

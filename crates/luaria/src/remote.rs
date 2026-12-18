@@ -9,6 +9,7 @@ use std::io;
 use crate::process::Alvo;
 
 pub const PTRACE_ATTACH: i32 = 16;
+pub const PTRACE_INTERRUPT: i32 = 18;
 pub const PTRACE_DETACH: i32 = 17;
 pub const PTRACE_GETREGS: i32 = 12;
 pub const PTRACE_SETREGS: i32 = 13;
@@ -86,6 +87,32 @@ pub fn parar(tid: i32) -> io::Result<()> {
     unsafe { waitpid(tid, &mut st, 0) };
     if (st & 0xff) != 0x7f {
         return Err(io::Error::new(io::ErrorKind::Other, "thread did not stop"));
+    }
+    Ok(())
+}
+
+/// PTRACE_INTERRUPT: força uma thread já ptraceada (ou freshly cloned) a parar
+/// mesmo sem breakpoint. Usado para anexar a criança clone logo após o syscall.
+pub fn parar_interrupt(tid: i32) -> io::Result<()> {
+    // Freshly cloned threads are NOT traced yet: ATTACH first to become their
+    // tracer, then INTERRUPT to force the stop (ATTACH alone can leave the
+    // thread spinning in its park loop without ever stopping).
+    if unsafe { ptrace(PTRACE_ATTACH, tid, std::ptr::null_mut(), std::ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut st = 0;
+    unsafe { waitpid(tid, &mut st, 0) };
+    if (st & 0xff) == 0x7f {
+        return Ok(());
+    }
+    // Not stopped yet: force it with INTERRUPT and wait again.
+    if unsafe { ptrace(PTRACE_INTERRUPT, tid, std::ptr::null_mut(), std::ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    st = 0;
+    unsafe { waitpid(tid, &mut st, 0) };
+    if (st & 0xff) != 0x7f {
+        return Err(io::Error::new(io::ErrorKind::Other, "interrupt: thread did not stop"));
     }
     Ok(())
 }

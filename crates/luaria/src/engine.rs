@@ -1070,9 +1070,10 @@ impl Motor {
         trap: u64,
         log: &mut Vec<String>,
     ) -> Result<(), ErroMotor> {
-        let paradas = self.alvo.parar_com_guarda();
-        let paradas = &paradas.tids;
+        let mut guard = self.alvo.parar_com_guarda();
+        let mut paradas: Vec<i32> = std::mem::take(&mut guard.tids);
         log.push(format!("threads paradas: {}", paradas.len()));
+        let mut own_child_out: Option<(i32, u64)> = None;
         let mut forcada: Option<(i32, [u64; 27])> = None;
         // (tid, L) da thread forçada: o corpo do luaD_call clobbers r14/rsi/rdx
         // antes do nosso interrupt parar a thread, então os regs lidos pós-pausa
@@ -1093,7 +1094,7 @@ impl Motor {
                 if !evitar_ls && round {
                     break;
                 }
-                for &t in paradas {
+                for &t in &paradas {
                     let Some(r) = regs_completos(t) else { continue };
                     let Some(off) = r[16].checked_sub(freio.stub) else { continue };
                     if !(crate::hook::SPIN_INICIO..crate::hook::SPIN_FIM).contains(&off) {
@@ -1112,6 +1113,7 @@ impl Motor {
                 }
             }
             if tid_opt.is_none() {
+                eprintln!("[stage] selection: no spinning worker -> force-worker path");
                 // Jogo ocioso: nenhum worker entrou no luaD_call desde o arm.
                 // Força um worker não-Main a entrar: salva os regs, reposiciona
                 // rip na entrada do hook com (L, argv, nres) e deixa correr —
@@ -1132,6 +1134,7 @@ impl Motor {
                 // GC por-worker precisa deles (audit 2026-12-13: o thread que
                 // morre em 0x360a016 é um Worker C cujo G nunca era congelado).
                 let mut gs_workers: Vec<(i32, u64, u64)> = Vec::new();
+                eprintln!("[stage] force-worker: scanning {} candidates", nomes.len());
                 for &(t, ref nome) in &nomes {
                     if nome == "Main" {
                         continue;
@@ -1156,6 +1159,7 @@ impl Motor {
                     if cache_n == 0 {
                         continue;
                     }
+                    eprintln!("[stage] force-worker: thread {t} cache_n={cache_n}");
                     // Coerência REAL do lua_State. Offsets: OFF_BASE=0x20 (reg
                     // base/r10), OFF_TOP=0x28, OFF_STACK=0x30. O código antigo
                     // lia l+0x20 como se fosse "top" e nunca checava o base — por
@@ -1167,6 +1171,7 @@ impl Motor {
                     let top_cand = self.alvo.u64_em(l + OFF_TOP).unwrap_or(0);
                     let stk_cand = self.alvo.u64_em(l + OFF_STACK).unwrap_or(0);
                     let dentro_stk = |p: u64| p >= stk_cand && p.saturating_sub(stk_cand) <= 0x100_000;
+                    eprintln!("[stage] force-worker: thread {t} coherence: stk={stk_cand:#x} top={top_cand:#x} base={base_cand:#x}");
                     if stk_cand < 0x10_0000
                         || !self.alvo.dentro_do_processo(stk_cand)
                         || !dentro_stk(top_cand)
@@ -1185,11 +1190,15 @@ impl Motor {
                     }
                     let eh_worker = nome.starts_with("RBX Worker");
                     let score = cache_n * 2 + if eh_worker { 1000 } else { 0 };
+                    eprintln!("[stage] force-worker: thread {t} passed coherence, score={score}");
                     let g_cand = self.alvo.u64_em(l + 0x18).unwrap_or(0);
+                    eprintln!("[stage] force-worker: thread {t} pushed to cands");
                     gs_workers.push((t, l, g_cand));
                     cands.push((score, t, nome.clone(), l, r));
                 }
                 cands.sort_by(|a, b| b.0.cmp(&a.0));
+                eprintln!("[stage] force-worker: scan done, {} cands", cands.len());
+                eprintln!("[stage] force-worker: G-freeze audit starting");
                 // Congelamento de GC por-worker (auditoria de sobrevivência:
                 // o G congelado até hoje era só o do worker forçado; quem morre
                 // em +0x360a016 é outro worker). Com LUARIA_CONGELA_TODOS=1,
@@ -1215,9 +1224,38 @@ impl Motor {
                     }
                     log.push(format!("G workers: {} G distintos", vistos.len()));
                 }
+                eprintln!("[stage] force-worker: G-freeze audit done, {} Gs", gs_workers.len());
                 let mut forcou = false;
                 for &(score, t, ref nome, l, orig) in &cands {
                     if forcou {
+                        break;
+                    }
+                    if std::env::var("LUARIA_OWNTHREAD").is_ok() {
+                        // Veículo de thread própria (H1): o worker emprestado
+                        // NÃO roda nenhuma instrução. Armar o frame sintético de
+                        // luaD_call é exatamente o que fabrica a vítima — foi o
+                        // que matou 1189554 no ar antes da gate em 2026-12-18
+                        // ("no registers for thread" logo após "regs set,
+                        // detaching"). Aqui só anexamos e paramos via
+                        // INTERRUPT: regs originais intocados, o worker retoma
+                        // o próprio loadsafe intacto no fim. O veículo das
+                        // chamadas remotas é a child clonada mais abaixo.
+                        // O mundo já foi parado por ATTACH em parar_com_guarda,
+                        // então o candidato normalmente já está anexado e parado
+                        // (regs legíveis). Só falta INTERRUPT se algo o soltou.
+                        if regs_completos(t).is_none()
+                            && crate::remote::parar_interrupt(t).is_err()
+                        {
+                            log.push(format!("thread {t} ({nome}): interrupt falhou (ownthread)"));
+                            continue;
+                        }
+                        forcada = Some((t, orig));
+                        forced_l = Some((t, l));
+                        tid_opt = Some(t);
+                        forcou = true;
+                        log.push(format!(
+                            "thread {t} ({nome}) parada SEM ARMAR score={score} L={l:#x} (ownthread)"
+                        ));
                         break;
                     }
                     let mut nr = orig;
@@ -1227,32 +1265,93 @@ impl Motor {
                         // laço de parque (jmp $) em espaço livre da página do
                         // stub. O worker roda luaD_call com os args sintéticos e,
                         // ao voltar, fica girando aqui até o restore de regs.
-                        let park = freio.stub + 0x6F8;
-                        let _ = self.alvo.escrever(park, &[0xEB, 0xFE]);
-                        let mut sp = nr[19];
-                        if sp % 16 != 8 {
-                            sp -= 8; // alinhamento de entrada de função (≡8 mod 16)
+                        let park = freio.stub + crate::hook::SPIN_INICIO - 4; // 4 bytes before SPIN_INICIO: the cmp instruction that checks flag==3
+                        // Trampoline at park: mov rax, L then jmp to stub pause loop
+                        // so the stub's pause check reads [rax+OFF_FLAG] correctly.
+                        let mut tramp_bytes = Vec::new();
+                        tramp_bytes.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+                        tramp_bytes.extend_from_slice(&l.to_le_bytes());
+                        tramp_bytes.extend_from_slice(&[0xE9]); // jmp rel32
+                        // jmp target: stub+SPIN_INICIO-4 (the cmp instruction)
+                        let jmp_target = freio.stub + crate::hook::SPIN_INICIO - 4;
+                        // rel32 = target - (rip after jmp instruction) = target - (park + 10)
+                        // park == jmp_target, so offset = -10
+                        let jmp_off = -10i32;
+                        tramp_bytes.extend_from_slice(&jmp_off.to_le_bytes());
+                        self.alvo.escrever(park, &tramp_bytes).ok();
+                        // Fresh stack region: mmap a new 8MB stack for the synthetic frame.
+                        let mmap_off = crate::plt::Imports::load(&self.elf)
+                            .stub("mmap")
+                            .ok_or_else(|| ErroMotor::Io("payload does not import mmap".into()))?;
+                        let fresh_stack = self.alvo.base + mmap_off as u64;
+                        let sessao_tmp = Sessao::ja_parada(t).map_err(|e| ErroMotor::Io(e.to_string()))?;
+                        let sp_raw = sessao_tmp
+                            .chamar(&self.alvo, fresh_stack, [0, 0x800_000, 3, 0x22, u64::MAX, 0], trap, 0)
+                            .map_err(|e| ErroMotor::Io(format!("fresh stack mmap: {e}")))?;
+                        drop(sessao_tmp);
+                        if sp_raw == 0 || sp_raw >= 0x8000_0000_0000 {
+                            log.push(format!("fresh stack mmap bad: {sp_raw:#x}"));
+                            continue;
                         }
-                        sp -= 0x2000; // 8KB: proven sufficient for exec chain; deeper offsets hit guard page
-                        let sp_al = if sp % 16 == 8 { sp } else { sp - 8 };
-                        match self.alvo.escrever(sp_al, &park.to_le_bytes()) {
+                        // Valid x86-64 stack frame for luaD_call entry:
+                        // rsp points to a return address (park sentinel), and
+                        // luaD_call's prologue pushes registers below rsp.
+                        // The epilogue ret pops rsp which has the park sentinel.
+                        let mut sp = sp_raw + 0x800_000 - 0x100;
+                        if sp % 16 != 8 {
+                            sp -= 8;
+                        }
+                        let sp_al = sp;
+                        // Write the stub's catcher as the return address at [rsp]:
+                        // luaD_call's epilogue ret lands in the catcher, which
+                        // stores retval/retsave and jmps to the stub's pause loop.
+                        // The catcher needs valid retval/retsave slots written first.
+                        let catcher = freio.stub + crate::hook::OFF_CATCHER;
+                        let retval_slot = freio.stub + crate::hook::OFF_RETVAL;
+                        let retsave_slot = freio.stub + crate::hook::OFF_RETSAVE;
+                        // Write dummy values so the catcher's mov instructions don't fault
+                        let _ = self.alvo.escrever(retval_slot, &0u64.to_le_bytes());
+                        let _ = self.alvo.escrever(retsave_slot, &park.to_le_bytes());
+                        match self.alvo.escrever(sp_al, &catcher.to_le_bytes()) {
                             Ok(()) => {}
                             Err(e) => {
-                                log.push(format!("sentinel stack falhou: {e}"));
+                                log.push(format!("catcher stack falhou: {e}"));
                                 continue;
                             }
                         }
-                        nr[19] = sp_al;        // rsp = frame sintético
-                        nr[16] = freio.fn_addr; // rip
-                        nr[14] = l;            // rdi = L
-                        nr[13] = freio.stub + 0x800; // rsi = argv (slot OFF_ARGS)
-                        nr[12] = 1;            // rdx = nres
+                        // Synthetic frame regs, correct x86-64 ptrace layout:
+                        // nr[0..3]=r15,r14,r13,r12; nr[4]=rbp; nr[5]=rbx;
+                        // nr[6..11]=r11,r10,r9,r8,rax,rcx; nr[12]=rdx; nr[13]=rsi;
+                        // nr[14]=rdi; nr[16]=rip; nr[19]=rsp; nr[20]=ss.
+                        nr[0] = 0;   // r15
+                        nr[1] = 0;   // r14
+                        nr[2] = 0;   // r13
+                        nr[3] = 0;   // r12
+                        nr[4] = sp_al - 0x100; // rbp = frame pointer after luaD_call prologue pushes 8 regs (0x100 bytes)
+                        nr[5] = 0;   // rbx
+                        nr[6] = park; // r11 = park sentinel (catcher jmp *%r11 lands here)
+                        nr[7] = 0;   // r10
+                        nr[8] = 0;   // r9
+                        nr[9] = 0;   // r8
+                        nr[10] = l;  // rax = L (stub pause check reads [rax+OFF_FLAG])
+                        nr[11] = 0;  // rcx
+                        nr[12] = 1;  // rdx = nres
+                        nr[13] = freio.stub + 0x800; // rsi = argv slot
+                        nr[14] = l;  // rdi = L (luaD_call first arg)
+                        nr[19] = sp_al; // rsp
+                        nr[20] = 0x2b; // ss (user data segment)
+                        nr[16] = self.alvo.base + 0x271acc5; // rip = luaD_call entry
+                        // Set flag=3 BEFORE detaching: the stub's pause loop
+                        // checks flag==4 after the host sets flag==3. Without
+                        // this, the thread enters the stub but never pauses.
+                        let _ = self.alvo.escrever(freio.stub + crate::hook::OFF_FLAG, &3u32.to_le_bytes());
                         if crate::remote::setregs(t, &unsafe { std::mem::transmute::<[u64; 27], crate::remote::Regs>(nr) }).is_err() {
                             continue;
                         }
-                        if crate::remote::continuar(t).is_err() {
-                            continue;
-                        }
+                        eprintln!("[stage] force-worker: thread {t} regs set, detaching");
+                        // Detach so the thread runs FREE and can reach the stub.
+                        // PTRACE_CONT would leave it traced and stuck.
+                        crate::remote::soltar(t);
                         // A thread solta corre sem tracer → GETREGS falha com
                         // ESRCH. Re-paramos com PTRACE_INTERRUPT assim que ela
                         // entra no laço de pausa do stub (user-space spin): fica
@@ -1296,8 +1395,9 @@ impl Motor {
                         ));
                         break;
                     }
-                // espera ela chegar ao laço de pausa (flag=4)
-                if tid_opt.is_some() {
+                // espera ela chegar ao laço de pausa (flag=4). Em ownthread a
+                // thread parada nunca entra no stub (não foi armada) — pular.
+                if tid_opt.is_some() && std::env::var("LUARIA_OWNTHREAD").is_err() {
                     let t0 = std::time::Instant::now();
                     while !freio.em_pausa(&self.alvo) && t0.elapsed().as_secs() < 3 {
                         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1352,7 +1452,7 @@ impl Motor {
                 log.push(format!("  G+0x398 key={tab:#x} cache_naozero={n_cache}"));
                 // Varre TODAS as threads paradas: qual G tem table6 != 0?
                 let mut gs_todos: Vec<u64> = Vec::new();
-                for &t in paradas {
+                for &t in &paradas {
                     let Some(r) = regs_completos(t) else { continue };
                     let lt = r[14];
                     if lt < 0x1000 {
@@ -1544,7 +1644,205 @@ impl Motor {
                 return Err(ErroMotor::ForaDoJogo);
             }
 
-            let sessao = Sessao::ja_parada(tid).map_err(|e| ErroMotor::Io(e.to_string()))?;
+            let mut own_child: Option<(i32, u64)> = None;
+            if std::env::var("LUARIA_OWNTHREAD").is_ok() {
+                // Guard de clean moment: antes do churn, varre TODOS os workers
+                // parados; se algum tem frames de loadsafe na pilha nativa,
+                // solta o mundo, ~100ms, re-pausa e re-checa (raça medida:
+                // hb25 4/6 printed, 1/6 survived — a vítima é um worker
+                // mid-loadsafe cujo ctx buffer o churn libera).
+                let ls_lo = self.alvo.base + 0x3608610;
+                let ls_hi = self.alvo.base + 0x360a095;
+                let n_ls = |t: i32| -> usize {
+                    let Some(r) = regs_completos(t) else { return 0 };
+                    let (rbp, rsp) = (r[4], r[19]);
+                    if !(rsp > 0x1_0000 && rbp > 0x1000 && rsp < rbp + 0x10_0000) {
+                        return 0;
+                    }
+                    let ini = rsp - 0x10000;
+                    let fim = (rbp + 0x200).min(ini + 0x20000);
+                    let Ok(b) = self.alvo.bytes(ini, (fim - ini) as usize) else { return 0 };
+                    b.chunks_exact(8)
+                        .filter(|w| {
+                            let q = u64::from_le_bytes((*w).try_into().unwrap());
+                            q >= ls_lo && q < ls_hi
+                        })
+                        .count()
+                };
+                for round in 0..3 {
+                    let sujo = paradas
+                        .iter()
+                        .copied()
+                        .filter(|&t| self.alvo.nome_thread(t).as_deref() != Some("Main"))
+                        .filter(|&t| n_ls(t) > 0)
+                        .collect::<Vec<_>>();
+                    if sujo.is_empty() {
+                        break;
+                    }
+                    log.push(format!(
+                        "clean-moment round {round}: {} workers mid-loadsafe ({sujo:?}) — solta o mundo",
+                        sujo.len()
+                    ));
+                    drop(guard);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    guard = self.alvo.parar_com_guarda();
+                    paradas = std::mem::take(&mut guard.tids);
+                    log.push(format!("re-pausa: {} threads", paradas.len()));
+                    if paradas.is_empty() {
+                        // Re-pausou nothing: workers are mid-loadsafe and never
+                        // entered the stub. Keep the original pause state and
+                        // pick the cleanest thread from the first paradas list.
+                        log.push("re-pausa caught 0 threads: using original pause set".into());
+                        guard = self.alvo.parar_com_guarda();
+                        paradas = std::mem::take(&mut guard.tids);
+                        break;
+                    }
+                }
+                // pick a clean borrowed thread (non-Main, no loadsafe frames)
+                // used ONLY to run the clone shellcode
+                let clean = paradas
+                    .iter()
+                    .copied()
+                    .filter(|&t| self.alvo.nome_thread(t).as_deref() != Some("Main"))
+                    .filter(|&t| n_ls(t) == 0)
+                    .min()
+                    .ok_or_else(|| ErroMotor::Io(format!("no clean borrowed thread for clone: paradas={paradas:?}")))?;
+                let sessao_clone = Sessao::ja_parada(clean).map_err(|e| ErroMotor::Io(e.to_string()))?;
+                let mmap_off = crate::plt::Imports::load(&self.elf)
+                    .stub("mmap")
+                    .ok_or_else(|| ErroMotor::Io("payload does not import mmap".into()))?;
+                let stack_sz: u64 = 0x800_000; // 8 MB: plan's deepest-call budget
+                let stack = sessao_clone
+                    .chamar(
+                        &self.alvo,
+                        self.alvo.base + mmap_off as u64,
+                        [0, stack_sz, 3, 0x22, u64::MAX, 0],
+                        trap,
+                        0,
+                    )
+                    .map_err(|e| ErroMotor::Io(format!("own-thread stack mmap: {e}")))?;
+                if stack == 0 || stack >= 0x8000_0000_0000 {
+                    return Err(ErroMotor::Io(format!("bad own stack mmap {stack:#x}")));
+                }
+                let region = sessao_clone
+                    .chamar(
+                        &self.alvo,
+                        self.alvo.base + mmap_off as u64,
+                        [0, 0x4000, 7, 0x22, u64::MAX, 0],
+                        trap,
+                        0,
+                    )
+                    .map_err(|e| ErroMotor::Io(format!("own-thread region mmap: {e}")))?;
+                if region == 0 || region >= 0x8000_0000_0000 {
+                    return Err(ErroMotor::Io(format!("bad own region mmap {region:#x}")));
+                }
+                drop(sessao_clone);
+                // shellcode bytes identical to cli.rs thread-probe (PASS live)
+                const SC_CLONE: [u8; 79] = [
+                    0x48, 0x8B, 0x1F, 0x48, 0x8B, 0x6F, 0x08, 0x4C, 0x8B, 0x67,
+                    0x10, 0x4C, 0x8B, 0x6F, 0x18, 0x49, 0x89, 0x5D, 0x08, 0x48,
+                    0x83, 0xEB, 0x10, 0x48, 0x89, 0x2B, 0x4C, 0x89, 0x63, 0x08,
+                    0xB8, 0x38, 0x00, 0x00, 0x00, 0xBF, 0x00, 0x0D, 0x01, 0x00,
+                    0x48, 0x89, 0xDE, 0x31, 0xD2, 0x45, 0x31, 0xD2, 0x45, 0x31,
+                    0xC0, 0x0F, 0x05, 0x49, 0x89, 0x45, 0x10, 0x48, 0x85, 0xC0,
+                    0x74, 0x0B, 0x49, 0x89, 0x45, 0x00, 0x31, 0xC0, 0xC3, 0x90,
+                    0x90, 0x90, 0x90, 0x31, 0xED, 0x58, 0x5F, 0xFF, 0xE0,
+                ];
+                const SC_EXEC: [u8; 35] = [
+                    0x48, 0x89, 0xFB, 0x48, 0x8B, 0x03, 0x48, 0x8B, 0x7B, 0x08,
+                    0x48, 0x8B, 0x73, 0x10, 0x48, 0x8B, 0x53, 0x18, 0x48, 0x8B,
+                    0x4B, 0x20, 0x4C, 0x8B, 0x43, 0x28, 0x4C, 0x8B, 0x63, 0x30,
+                    0xFF, 0xD0, 0x41, 0xFF, 0xE4,
+                ];
+                let cfg = region + 0x100;
+                let execargs = region + 0x280;
+                let park = region + 0x300;
+                let tid_slot = region + 0x3C0;
+                self.alvo.escrever(region, &SC_CLONE).map_err(|e| ErroMotor::Io(e.to_string()))?;
+                self.alvo.escrever(region + 0x200, &SC_EXEC).map_err(|e| ErroMotor::Io(e.to_string()))?;
+                self.alvo.escrever(park, &[0xEB, 0xFE]).ok();
+                let mut sc = [0u8; 32];
+                sc[0..8].copy_from_slice(&(stack + stack_sz).to_le_bytes());
+                sc[8..16].copy_from_slice(&(region + 0x200).to_le_bytes());
+                sc[16..24].copy_from_slice(&execargs.to_le_bytes());
+                sc[24..32].copy_from_slice(&tid_slot.to_le_bytes());
+                self.alvo.escrever(cfg, &sc).map_err(|e| ErroMotor::Io(e.to_string()))?;
+                let mut ea = [0u8; 56];
+                ea[48..56].copy_from_slice(&park.to_le_bytes());
+                self.alvo.escrever(execargs, &ea).map_err(|e| ErroMotor::Io(e.to_string()))?;
+                // run the clone shellcode on the clean borrowed thread
+                let sessao_clone2 = Sessao::ja_parada(clean).map_err(|e| ErroMotor::Io(e.to_string()))?;
+                eprintln!("[stage] own-thread: running clone shellcode on {clean}");
+                let r = sessao_clone2
+                    .chamar(&self.alvo, region, [cfg, 0, 0, 0, 0, 0], trap, 0)
+                    .map_err(|e| ErroMotor::Io(format!("own clone shellcode: {e}")))?;
+                log.push(format!("own-thread: clone call ret={r:#x}"));
+                // Read tid_slot IMMEDIATELY: the clone syscall just stored the
+                // child TID there. Attach before the child runs far.
+                let slot_raw = self.alvo.u64_em(tid_slot).unwrap_or(u64::MAX);
+                let mut child: i32 = if slot_raw > 0 && slot_raw <= i32::MAX as u64 {
+                    slot_raw as i32
+                } else {
+                    let comm = self.alvo.nome_thread(clean).unwrap_or_default();
+                    self.alvo
+                        .tids()
+                        .into_iter()
+                        .filter(|&t| t != clean && self.alvo.nome_thread(t).as_deref() == Some(comm.as_str()))
+                        .find(|&t| self.alvo.rip(t) == Some(park))
+                        .ok_or_else(|| ErroMotor::Io(format!("own child not present (slot={slot_raw:#x})")))?
+                };
+                crate::remote::parar_interrupt(child).map_err(|e| ErroMotor::Io(format!("attach own child: {e}")))?;
+                drop(sessao_clone2);
+                // confirm the child actually parked at `park` before using it
+                if let Some(rip) = self.alvo.rip(child) {
+                    log.push(format!("own-thread: child rip={rip:#x} (park={park:#x})"));
+                    if rip != park {
+                        // child didn't park where expected; it may have run SC_EXEC
+                        // and jumped to stub. Re-attach and check.
+                        log.push(format!("own-thread: child not at park, checking siblings"));
+                        let sibs: Vec<i32> = self.alvo.tids()
+                            .into_iter()
+                            .filter(|&t| t != clean && t != tid && self.alvo.nome_thread(t).as_deref() == Some(self.alvo.nome_thread(clean).unwrap_or_default().as_str()))
+                            .collect();
+                        for &s in &sibs {
+                            let r = self.alvo.rip(s).unwrap_or(0);
+                            let marker = if r == park { "<- PARK" } else { "" };
+                            log.push(format!("  sibling {s}: rip={r:#x} {}", marker));
+                        }
+                        let found = sibs.iter().copied().find(|&s| self.alvo.rip(s) == Some(park));
+                        match found {
+                            Some(t) => {
+                                crate::remote::parar_interrupt(t).map_err(|e| ErroMotor::Io(format!("re-attach {t}: {e}")))?;
+                                child = t;
+                            }
+                            None => return Err(ErroMotor::Io(format!("child not parked at {park:#x}; siblings={sibs:?}"))),
+                        }
+                    }
+                }
+                let cs = Sessao::ja_parada(child).map_err(|e| ErroMotor::Io(e.to_string()))?;
+                eprintln!("[stage] own-thread: child={child} parked as bridge vehicle");
+                log.push(format!("own-thread: child tid={child} as bridge vehicle"));
+                own_child = Some((child, region));
+                own_child_out = Some((child, region));
+                // the borrowed worker that sniffed L is released immediately:
+                // no suspended frame = no GC victim (H1 by-construction)
+                crate::remote::soltar(tid);
+                paradas.retain(|&t| t != tid);
+                log.push(format!("worker {tid} liberado após sniff (sem frame suspenso)"));
+            }
+
+            // own-thread vehicle: the cloned thread parked at `park` drives the
+            // whole pipeline (preparar_nativas, regiao_dados, carregar→spawn,
+            // executar_estrategia) exactly like the thread-probe PASS measured
+            // live. Without LUARIA_OWNTHREAD the borrowed paused worker stays.
+            let sessao = match own_child {
+                Some((child, _region)) => {
+                    let cs = Sessao::ja_parada(child).map_err(|e| ErroMotor::Io(e.to_string()))?;
+                    log.push(format!("own-thread: bridge vehicle = child {child}"));
+                    cs
+                }
+                None => Sessao::ja_parada(tid).map_err(|e| ErroMotor::Io(e.to_string()))?,
+            };
 
             // O cliente mantém o LuaApp (menu) vivo ao lado do jogo. As threads
             // do app também chamam luaD_call, então sem filtro o script roda no
@@ -1595,10 +1893,14 @@ impl Motor {
                 return Ok(());
             }
             let nativas = self.preparar_nativas(&sessao, trap, freio.stub, log);
+            eprintln!("[stage] pipeline: natives ready");
             let src_addr = self.regiao_dados(&sessao, freio.stub, trap)?;
+            eprintln!("[stage] pipeline: src={src_addr:#x}");
             self.alvo.escrever(src_addr, chunk).map_err(|e| ErroMotor::Io(e.to_string()))?;
+            eprintln!("[stage] pipeline: chunk written to {src_addr:#x}");
             let (func, assinatura) =
                 self.carregar(&sessao, tid, freio, l, top_antes, nome, src_addr, chunk.len(), trap, log)?;
+            eprintln!("[stage] pipeline: carregar done func={func:#x}");
             // Pós-carregar: o cache-pass inicializou a deser-cache (arr/msk
             // eram NULL antes do load). Re-lê e salva as regiões agora válidas
             // pra que restaurar_dados as devolva ao jogo antes de soltar threads.
@@ -1670,6 +1972,24 @@ impl Motor {
         // reposicionado na entrada do luaD_call para entrar no laço de pausa).
         if let Some((t, orig)) = forcada {
             crate::remote::setregs(t, &unsafe { std::mem::transmute::<[u64; 27], crate::remote::Regs>(orig) }).ok();
+        }
+        // LUARIA_OWNTHREAD: encerra a thread própria apontando rip para um
+        // `exit(60)` e DESANEXANDO (DETACH retoma a thread e ela sai sozinha).
+        // A Sessao da criança já foi solta no Drop acima; aqui só reescreve
+        // rip e detacha. Sem isso a thread nossa vive para sempre no processo.
+        if let Some((child, region)) = own_child_out {
+            if let Some(mut r) = regs_completos(child) {
+                let exit_stub = region + 0x380;
+                let _ = self.alvo.escrever(exit_stub, &[0xB8, 0x3C, 0x00, 0x00, 0x00, 0x31, 0xFF, 0x0F, 0x05]);
+                r[16] = exit_stub; // rip
+                crate::remote::setregs(child, &unsafe { std::mem::transmute::<[u64; 27], crate::remote::Regs>(r) }).ok();
+                crate::remote::soltar(child);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                log.push(format!("own-thread: child {child} exited via exit(60)"));
+            } else {
+                crate::remote::soltar(child);
+                log.push(format!("own-thread: child {child} detached (regs unreadable)"));
+            }
         }
         r
     }
